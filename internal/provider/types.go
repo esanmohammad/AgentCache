@@ -98,5 +98,10 @@ type CanonicalResponse struct {
 	Usage        Usage    `json:"usage"`
 	Raw          []byte   `json:"raw,omitempty"`           // canonical full body for exact replay
 	StreamChunks [][]byte `json:"stream_chunks,omitempty"` // optional: original wire chunks for byte-exact replay
-	CreatedUnix  int64    `json:"created_unix"`            // set by caller at store time
+	// StreamMediaType is the upstream Content-Type captured when a streamed
+	// response was decoded (e.g. "text/event-stream; charset=utf-8"). Replay-on-hit
+	// reuses it so the cached stream's response headers match the original; empty
+	// for responses captured on the non-stream path.
+	StreamMediaType string `json:"stream_media_type,omitempty"`
+	CreatedUnix     int64  `json:"created_unix"` // set by caller at store time
 }

@@ -144,7 +144,7 @@ func main() {
 		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
 		"drift_bar", cfg.Learning.DriftBar,
 		"live_sample_rate", cfg.Learning.LiveSampleRate,
-		slog.String("version", "m6"),
+		slog.String("version", "m8"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)

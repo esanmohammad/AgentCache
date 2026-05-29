@@ -51,6 +51,25 @@ type Adapter interface {
 	Pricing(model string) (inPerM, outPerM, cacheReadPerM, cacheWritePerM float64, ok bool)
 }
 
+// StreamPath is an optional Adapter capability for providers that signal
+// streaming through the request URL rather than a request-body field. Gemini is
+// the sole such provider: it streams via the :streamGenerateContent action in
+// the path, so its parsed CanonicalRequest carries no Params.Stream flag. The
+// proxy type-asserts for this interface to decide how a request streams;
+// adapters that carry an explicit body flag (openai-chat/responses set
+// Params.Stream, anthropic sets it from "stream":true) need not implement it —
+// their streams are always SSE.
+type StreamPath interface {
+	// StreamKind classifies a request URL: isStream is true when the endpoint
+	// streams at all; isSSE is true when it streams as Server-Sent Events (the
+	// only framing AgentCache's capture/replay lane reproduces). A provider whose
+	// streaming endpoint can also emit a non-SSE framing (Gemini's default
+	// :streamGenerateContent returns a JSON array unless ?alt=sse is set) reports
+	// isStream=true, isSSE=false for that form so the proxy can pass it through
+	// uncached rather than mis-frame the replay.
+	StreamKind(path, rawQuery string) (isStream, isSSE bool)
+}
+
 // Registry maps providers to their adapters.
 type Registry struct {
 	adapters map[Provider]Adapter

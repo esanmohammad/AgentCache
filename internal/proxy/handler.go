@@ -139,16 +139,41 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			req.Model = m
 		}
 
-		// Streaming is handled in M8; for now bypass the cache and proxy raw.
-		if req.Params.Stream {
-			h.forwardAndCopy(w, r.Context(), ad, ur)
-			h.observe(start, "stream", provLabel, "passthrough")
-			return
-		}
-
 		dec := h.cls.Classify(req)
 		p := h.paths[dec.Path]
 		route := shadow.Route{Path: dec.Path, Provider: string(req.Provider), Model: req.Model, Tenant: tenant}
+
+		// Streaming (M8): capture-on-miss / replay-on-hit through the same lane the
+		// classifier picked. Handled in stream.go so the SSE I/O stays isolated from
+		// the non-stream JSON path. Most providers carry a "stream" body flag
+		// (req.Params.Stream); Gemini signals streaming via the URL action and
+		// classifies it through the provider.StreamPath optional interface.
+		isStream, isSSE := false, false
+		if sp, ok := ad.(provider.StreamPath); ok {
+			isStream, isSSE = sp.StreamKind(r.URL.Path, r.URL.RawQuery)
+		}
+		if req.Params.Stream || isSSE {
+			// Record the stream intent on the canonical request so it is truthful for
+			// Gemini (whose body carries no stream flag). Note: for Gemini this does
+			// NOT separate the cache key from the unary endpoint — the request body
+			// (hence RawHash) is identical — so a Gemini :generateContent entry and a
+			// :streamGenerateContent?alt=sse entry intentionally share one corpus. That
+			// is correct: the body is identical so the model's answer is the same; the
+			// proxy re-frames per the requesting client's transport (EncodeResponse for
+			// unary, EncodeStream for SSE).
+			req.Params.Stream = true
+			h.handleStream(w, r, ad, req, ur, dec, p, route, start, provLabel)
+			return
+		}
+		if isStream {
+			// A URL-signalled stream in a NON-SSE framing (Gemini's default
+			// :streamGenerateContent JSON array). AgentCache's capture/replay lane only
+			// reproduces SSE, so serving this from cache could mis-frame the reply.
+			// Pass it straight through, uncached, streaming the upstream bytes verbatim.
+			h.forwardAndCopy(w, r.Context(), ad, ur)
+			h.observe(start, string(dec.Path), provLabel, "passthrough")
+			return
+		}
 
 		// Live hit?
 		if p != nil && dec.Mode == cache.ModeLive {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -75,6 +76,36 @@ func (a *GeminiAdapter) ModelFromPath(path string) string {
 		seg = seg[:s]
 	}
 	return seg
+}
+
+// StreamKind classifies a Gemini request URL (provider.StreamPath). Gemini,
+// unlike the OpenAI/Anthropic wires, signals streaming via the URL action rather
+// than a "stream" body field. The :streamGenerateContent action streams; it
+// emits Server-Sent Events only when ?alt=sse is set and otherwise returns a
+// top-level JSON array. AgentCache's capture/replay lane reproduces SSE, so a
+// non-SSE (array) stream reports isStream=true, isSSE=false and the proxy passes
+// it through uncached rather than replay it with the wrong framing. The match is
+// on the action segment after the model, so a model literally containing
+// "streamGenerateContent" elsewhere cannot trigger a false positive.
+func (a *GeminiAdapter) StreamKind(path, rawQuery string) (isStream, isSSE bool) {
+	const marker = "/models/"
+	i := strings.LastIndex(path, marker)
+	if i < 0 {
+		return false, false
+	}
+	seg := path[i+len(marker):]
+	// Defensive: a query may ride on the path segment; strip it before the action.
+	if q := strings.IndexByte(seg, '?'); q >= 0 {
+		seg = seg[:q]
+	}
+	c := strings.IndexByte(seg, ':')
+	if c < 0 || seg[c+1:] != "streamGenerateContent" {
+		return false, false
+	}
+	if v, err := url.ParseQuery(rawQuery); err == nil && v.Get("alt") == "sse" {
+		return true, true
+	}
+	return true, false
 }
 
 // ---- wire types (shared parts) ----
