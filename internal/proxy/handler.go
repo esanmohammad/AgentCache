@@ -153,8 +153,10 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			return
 		}
 
-		// Store on a parseable success when the path is live.
-		if p != nil && dec.Mode == cache.ModeLive {
+		// Populate the cache on any non-off lane (shadow included, so a lane can
+		// build its corpus before being promoted to live). Serving is still
+		// gated to live mode by the lookup block above.
+		if p != nil && dec.Mode != cache.ModeOff {
 			if serr := p.Store(r.Context(), req, resp); serr != nil {
 				h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
 			}

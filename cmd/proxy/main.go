@@ -12,9 +12,11 @@ import (
 
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
+	"agentcache/internal/cache/semantic"
 	"agentcache/internal/cache/tool"
 	"agentcache/internal/classifier"
 	"agentcache/internal/config"
+	"agentcache/internal/embed"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/proxy"
@@ -48,10 +50,25 @@ func main() {
 	}
 	kv := store.NewTiered(l1, l2)
 
-	// Cache paths (M0+M2: exact tool path).
-	toolPath := tool.New(kv, cfg.Routes.Tool.TTL.D())
+	// Cache paths: exact tool lane (M2) + confidence-gated semantic lane (M4).
+	// The semantic embedder is swappable; M4 ships the dependency-free
+	// feature-hashing baseline (ONNX MiniLM is the production upgrade — see
+	// internal/embed/SPIKE.md for the spike verdict).
+	dim := cfg.Embedder.Dim
+	if dim <= 0 {
+		dim = 384
+	}
+	emb := embed.NewBag(dim)
+	semanticPath := semantic.New(
+		emb,
+		func() store.VectorIndex { return store.NewBrute(dim) },
+		kv,
+		cfg.Routes.Semantic.Threshold,
+		cfg.Routes.Semantic.TTL.D(),
+	)
 	paths := map[cache.Name]cache.Path{
-		cache.PathTool: toolPath,
+		cache.PathTool:     tool.New(kv, cfg.Routes.Tool.TTL.D()),
+		cache.PathSemantic: semanticPath,
 	}
 	modes := map[cache.Name]cache.Mode{
 		cache.PathTool:     cache.Mode(string(cfg.Routes.Tool.Mode)),
@@ -84,7 +101,8 @@ func main() {
 		"addr", cfg.Server.Addr,
 		"l2", cfg.Storage.L2.Path,
 		"tool_mode", cfg.Routes.Tool.Mode,
-		slog.String("version", "m0"),
+		"semantic_mode", cfg.Routes.Semantic.Mode,
+		slog.String("version", "m4"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)

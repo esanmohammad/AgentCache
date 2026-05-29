@@ -1,0 +1,150 @@
+package semantic
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"agentcache/internal/cache"
+	"agentcache/internal/embed"
+	"agentcache/internal/provider"
+	"agentcache/internal/store"
+)
+
+type memKV struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func newMemKV() *memKV { return &memKV{m: map[string][]byte{}} }
+func (k *memKV) Get(_ context.Context, key string) ([]byte, bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	v, ok := k.m[key]
+	return v, ok, nil
+}
+func (k *memKV) Set(_ context.Context, key string, val []byte, _ time.Duration) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.m[key] = append([]byte(nil), val...)
+	return nil
+}
+func (k *memKV) Del(_ context.Context, key string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.m, key)
+	return nil
+}
+
+func newPath(threshold float64) *Path {
+	return New(embed.NewBag(384), func() store.VectorIndex { return store.NewBrute(384) }, newMemKV(), threshold, time.Minute)
+}
+
+func req(tenant, model, text string) *provider.CanonicalRequest {
+	return &provider.CanonicalRequest{
+		Provider: provider.OpenAIChat,
+		Model:    model,
+		Tenant:   tenant,
+		Messages: []provider.Message{{Role: provider.RoleUser, Content: []provider.Block{{Kind: provider.BlockText, Text: text}}}},
+		Raw:      []byte(fmt.Sprintf(`{"model":%q,"q":%q}`, model, text)),
+	}
+}
+
+func resp(text string) *provider.CanonicalResponse {
+	return &provider.CanonicalResponse{Model: "m", StopReason: "stop", Content: []provider.Block{{Kind: provider.BlockText, Text: text}}}
+}
+
+func TestSemantic_DuplicateHitsNearMissMisses(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	if p.Name() != cache.PathSemantic {
+		t.Fatalf("Name = %q", p.Name())
+	}
+
+	stored := req("t1", "gpt-4o", "reset my password on the account portal")
+	if err := p.Store(ctx, stored, resp("here is how to reset")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate query -> cosine 1.0 -> hit.
+	got, hit, err := p.Lookup(ctx, req("t1", "gpt-4o", "reset my password on the account portal"))
+	if err != nil || !hit {
+		t.Fatalf("duplicate must hit: hit=%v err=%v", hit, err)
+	}
+	if got.Content[0].Text != "here is how to reset" {
+		t.Fatalf("wrong response served: %+v", got.Content)
+	}
+
+	// Near-miss (only partial lexical overlap) -> below 0.9 -> miss.
+	if _, hit, _ := p.Lookup(ctx, req("t1", "gpt-4o", "reset my email notification settings")); hit {
+		t.Fatalf("near-miss must not hit at threshold 0.9")
+	}
+
+	// Unrelated -> miss.
+	if _, hit, _ := p.Lookup(ctx, req("t1", "gpt-4o", "cancel the quarterly billing invoice")); hit {
+		t.Fatalf("unrelated query must not hit")
+	}
+}
+
+func TestSemantic_TenantIsolation(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	text := "summarize the onboarding document for new hires"
+	if err := p.Store(ctx, req("tenantA", "gpt-4o", text), resp("A secret")); err != nil {
+		t.Fatal(err)
+	}
+	// Same query, different tenant -> different namespace -> miss (no leak).
+	if r, hit, _ := p.Lookup(ctx, req("tenantB", "gpt-4o", text)); hit {
+		t.Fatalf("cross-tenant hit leaked: %+v", r)
+	}
+	// Same tenant still hits.
+	if _, hit, _ := p.Lookup(ctx, req("tenantA", "gpt-4o", text)); !hit {
+		t.Fatalf("same-tenant duplicate should hit")
+	}
+}
+
+func TestSemantic_ModelIsolation(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	text := "translate this paragraph into French please"
+	_ = p.Store(ctx, req("t1", "gpt-4o", text), resp("oui"))
+	if _, hit, _ := p.Lookup(ctx, req("t1", "claude-opus-4-8", text)); hit {
+		t.Fatalf("cross-model hit must not occur")
+	}
+}
+
+func TestSemantic_ModelSeparatorNoCollision(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	text := "render the dashboard widget"
+	// Two distinct models, one crafted to straddle the nsKey separator; they
+	// must remain isolated (length-prefixed nsKey is injective).
+	_ = p.Store(ctx, req("t1", "a|openai-chat|b", text), resp("model-A secret"))
+	if r, hit, _ := p.Lookup(ctx, req("t1", "b", text)); hit {
+		t.Fatalf("model separator collision leaked: %+v", r)
+	}
+	if _, hit, _ := p.Lookup(ctx, req("t1", "a|openai-chat|b", text)); !hit {
+		t.Fatalf("same (tenant,provider,model) should still hit")
+	}
+}
+
+func TestSemantic_ZeroQueryNeverHitsEvenAtZeroThreshold(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0) // pathological threshold
+	_ = p.Store(ctx, req("t1", "gpt-4o", "some stored content here"), resp("arbitrary"))
+	// A token-less query embeds to a zero vector (score 0); it must not serve
+	// an arbitrary cached entry even though 0 >= threshold 0.
+	if r, hit, _ := p.Lookup(ctx, req("t1", "gpt-4o", "!!! ??? ...")); hit {
+		t.Fatalf("zero-similarity query served a false hit: %+v", r)
+	}
+}
+
+func TestSemantic_EmptyNamespaceMisses(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	if _, hit, err := p.Lookup(ctx, req("t1", "gpt-4o", "anything at all")); err != nil || hit {
+		t.Fatalf("lookup on empty index: hit=%v err=%v", hit, err)
+	}
+}
