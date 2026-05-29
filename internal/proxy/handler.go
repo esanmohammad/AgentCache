@@ -21,6 +21,7 @@ import (
 	"agentcache/internal/classifier"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
+	"agentcache/internal/shadow"
 )
 
 // Handler serves provider routes through the cache. The tenant is derived from
@@ -33,12 +34,13 @@ type Handler struct {
 	group   *coalesce.Group
 	metrics *obs.Metrics
 	log     *slog.Logger
+	shadow  *shadow.Engine // learning & safety layer; nil disables shadow processing
 	client  *http.Client
 }
 
-// New builds a Handler.
+// New builds a Handler. eng may be nil to disable the shadow/learning layer.
 func New(reg *provider.Registry, cls *classifier.Classifier,
-	paths map[cache.Name]cache.Path, group *coalesce.Group, metrics *obs.Metrics, log *slog.Logger) *Handler {
+	paths map[cache.Name]cache.Path, group *coalesce.Group, metrics *obs.Metrics, log *slog.Logger, eng *shadow.Engine) *Handler {
 	return &Handler{
 		reg:     reg,
 		cls:     cls,
@@ -46,6 +48,7 @@ func New(reg *provider.Registry, cls *classifier.Classifier,
 		group:   group,
 		metrics: metrics,
 		log:     log,
+		shadow:  eng,
 		client:  &http.Client{Timeout: 5 * time.Minute},
 	}
 }
@@ -57,6 +60,28 @@ func (h *Handler) Mount(r chi.Router) {
 		for _, route := range adapter.Routes() {
 			r.MethodFunc(route.Method, route.Path, h.handle(adapter))
 		}
+	}
+}
+
+// upstreamReq is the immutable data needed to replay a request upstream. It is
+// snapshotted from the inbound *http.Request so an asynchronous shadow sample can
+// fetch after the handler has returned — at which point the original request (and
+// its context) is no longer safe to read.
+type upstreamReq struct {
+	method   string
+	path     string
+	rawQuery string
+	header   http.Header // cloned, owned by this value
+	body     []byte
+}
+
+func snapshotReq(r *http.Request, body []byte) upstreamReq {
+	return upstreamReq{
+		method:   r.Method,
+		path:     r.URL.Path,
+		rawQuery: r.URL.RawQuery,
+		header:   r.Header.Clone(),
+		body:     body,
 	}
 }
 
@@ -83,6 +108,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			return
 		}
 		_ = r.Body.Close()
+		ur := snapshotReq(r, body)
 
 		tenant := auth.TenantFromKey(auth.CredentialFromRequest(r))
 		if tenant == "" {
@@ -93,7 +119,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		req, err := ad.ParseRequest(body)
 		if err != nil {
 			// Unparseable request: pure passthrough, no caching.
-			h.forwardAndCopy(w, r, ad, body)
+			h.forwardAndCopy(w, r.Context(), ad, ur)
 			h.observe(start, "parse", provLabel, "passthrough")
 			return
 		}
@@ -105,13 +131,14 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 
 		// Streaming is handled in M8; for now bypass the cache and proxy raw.
 		if req.Params.Stream {
-			h.forwardAndCopy(w, r, ad, body)
+			h.forwardAndCopy(w, r.Context(), ad, ur)
 			h.observe(start, "stream", provLabel, "passthrough")
 			return
 		}
 
 		dec := h.cls.Classify(req)
 		p := h.paths[dec.Path]
+		route := shadow.Route{Path: dec.Path, Provider: string(req.Provider), Model: req.Model, Tenant: tenant}
 
 		// Live hit?
 		if p != nil && dec.Mode == cache.ModeLive {
@@ -127,6 +154,14 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 					w.Header().Set("X-AgentCache", "hit")
 					_, _ = w.Write(out)
 					h.observe(start, string(dec.Path), provLabel, "hit")
+					// Permanent shadow sample: re-check a fraction of live hits on
+					// approximate routes against upstream to detect drift (PLAN.md
+					// §10). Exact lanes (not cache.Scored) are correct by
+					// construction and are never sampled.
+					if h.shadow != nil && isScored(p) && h.shadow.ShouldSampleLive() {
+						hash, _ := keying.RawHash(req)
+						go h.driftSample(route, hash, resp, ad, ur)
+					}
 					return
 				}
 			}
@@ -137,8 +172,9 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		if herr != nil {
 			hash = "nohash:" + provLabel
 		}
+		fetchStart := time.Now()
 		resp, _, derr := h.group.Do(hash, func() (*provider.CanonicalResponse, error) {
-			return h.fetch(r, ad, body)
+			return h.fetch(r.Context(), ad, ur)
 		})
 		if derr != nil {
 			var rp *rawPassthrough
@@ -151,6 +187,20 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			http.Error(w, "upstream error: "+derr.Error(), http.StatusBadGateway)
 			h.observe(start, string(dec.Path), provLabel, "error")
 			return
+		}
+		upstreamLatency := time.Since(fetchStart)
+
+		// Shadow mode on an approximate route: compare what the lane WOULD have
+		// served against the real response and record the divergence so the
+		// threshold learner can calibrate. Done before Store so the candidate
+		// reflects the pre-store corpus.
+		if h.shadow != nil && dec.Mode == cache.ModeShadow {
+			if sc, ok := p.(cache.Scored); ok {
+				cand, sim, had, lerr := sc.LookupScored(r.Context(), req)
+				if lerr == nil {
+					h.shadow.RecordDivergence(route, hash, cand, sim, had, resp, upstreamLatency)
+				}
+			}
 		}
 
 		// Populate the cache on any non-off lane (shadow included, so a lane can
@@ -168,11 +218,33 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 	}
 }
 
+// driftSample fetches a fresh upstream response (bypassing the in-flight cache)
+// and feeds the served-vs-real comparison to the drift detector. It runs after
+// the client has been served, on a background context, from a request snapshot.
+func (h *Handler) driftSample(route shadow.Route, hash string, served *provider.CanonicalResponse, ad provider.Adapter, ur upstreamReq) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.client.Timeout)
+	defer cancel()
+	fetchStart := time.Now()
+	real, err := h.fetch(ctx, ad, ur)
+	if err != nil {
+		return // upstream error / passthrough: no usable comparison
+	}
+	// Similarity is not used by drift detection (it watches match-rate); a live
+	// hit already cleared the serve threshold, so record it as fully confident.
+	h.shadow.ObserveLiveSample(route, hash, served, 1.0, real, time.Since(fetchStart))
+}
+
+// isScored reports whether p exposes a retrieval score (approximate lane).
+func isScored(p cache.Path) bool {
+	_, ok := p.(cache.Scored)
+	return ok
+}
+
 // fetch forwards to upstream and returns the parsed canonical response with its
 // original wire bytes in .Raw. Non-2xx or unparseable bodies are returned as a
 // *rawPassthrough error so they flow back to the client untouched.
-func (h *Handler) fetch(r *http.Request, ad provider.Adapter, body []byte) (*provider.CanonicalResponse, error) {
-	status, raw, ctype, err := h.doUpstream(r.Context(), r, ad, body)
+func (h *Handler) fetch(ctx context.Context, ad provider.Adapter, ur upstreamReq) (*provider.CanonicalResponse, error) {
+	status, raw, ctype, err := h.doUpstream(ctx, ad, ur)
 	if err != nil {
 		return nil, err
 	}
@@ -190,8 +262,8 @@ func (h *Handler) fetch(r *http.Request, ad provider.Adapter, body []byte) (*pro
 
 // forwardAndCopy proxies the request and copies the upstream response straight
 // to the client (used for streaming and unparseable requests).
-func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, ad provider.Adapter, body []byte) {
-	up, err := h.buildUpstream(r.Context(), r, ad, body)
+func (h *Handler) forwardAndCopy(w http.ResponseWriter, ctx context.Context, ad provider.Adapter, ur upstreamReq) {
+	up, err := h.buildUpstream(ctx, ad, ur)
 	if err != nil {
 		http.Error(w, "upstream build: "+err.Error(), http.StatusBadGateway)
 		return
@@ -226,8 +298,8 @@ func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, ad prov
 	}
 }
 
-func (h *Handler) doUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte) (int, []byte, string, error) {
-	up, err := h.buildUpstream(ctx, r, ad, body)
+func (h *Handler) doUpstream(ctx context.Context, ad provider.Adapter, ur upstreamReq) (int, []byte, string, error) {
+	up, err := h.buildUpstream(ctx, ad, ur)
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -243,19 +315,19 @@ func (h *Handler) doUpstream(ctx context.Context, r *http.Request, ad provider.A
 	return resp.StatusCode, raw, resp.Header.Get("Content-Type"), nil
 }
 
-func (h *Handler) buildUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte) (*http.Request, error) {
-	target := strings.TrimRight(ad.Upstream(), "/") + r.URL.Path
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
+func (h *Handler) buildUpstream(ctx context.Context, ad provider.Adapter, ur upstreamReq) (*http.Request, error) {
+	target := strings.TrimRight(ad.Upstream(), "/") + ur.path
+	if ur.rawQuery != "" {
+		target += "?" + ur.rawQuery
 	}
-	up, err := http.NewRequestWithContext(ctx, r.Method, target, strings.NewReader(string(body)))
+	up, err := http.NewRequestWithContext(ctx, ur.method, target, strings.NewReader(string(ur.body)))
 	if err != nil {
 		return nil, err
 	}
 	// Forward the client's headers (and query) verbatim, minus hop-by-hop ones.
 	// In passthrough mode this carries each provider's own credential upstream
 	// unchanged (Authorization: Bearer / x-api-key / x-goog-api-key / ?key=).
-	for k, vs := range r.Header {
+	for k, vs := range ur.header {
 		if isHopByHop(k) {
 			continue
 		}

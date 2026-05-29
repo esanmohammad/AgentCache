@@ -20,6 +20,7 @@ import (
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/proxy"
+	"agentcache/internal/shadow"
 	"agentcache/internal/store"
 )
 
@@ -74,11 +75,13 @@ func main() {
 		cache.PathTool:     tool.New(kv, cfg.Routes.Tool.TTL.D()),
 		cache.PathSemantic: semanticPath,
 	}
-	modes := map[cache.Name]cache.Mode{
+	// Runtime-mutable mode registry: the classifier reads it per request and the
+	// shadow drift detector can demote a live route to shadow through it.
+	modesReg := cache.NewModes(map[cache.Name]cache.Mode{
 		cache.PathTool:     cache.Mode(string(cfg.Routes.Tool.Mode)),
 		cache.PathSemantic: cache.Mode(string(cfg.Routes.Semantic.Mode)),
-	}
-	cls := classifier.New(modes)
+	})
+	cls := classifier.New(modesReg)
 	group := coalesce.New()
 
 	// Provider registry: all four wire protocols. Every ADK agent is cached for
@@ -90,7 +93,20 @@ func main() {
 	reg.Register(provider.NewAnthropic(cfg.Providers["anthropic"].Upstream))
 	reg.Register(provider.NewGemini(cfg.Providers["gemini"].Upstream))
 
-	h := proxy.New(reg, cls, paths, group, metrics, log)
+	// Shadow/learning & safety layer (PLAN.md §10): divergence logging, threshold
+	// learner, adaptive TTL, and drift auto-demote (demotes through modesReg).
+	eng := shadow.NewEngine(shadow.Config{
+		TargetMatchRate: cfg.Learning.TargetMatchRate,
+		MinSupport:      cfg.Learning.MinSupport,
+		FPBudget:        cfg.Learning.FPBudget,
+		DriftBar:        cfg.Learning.DriftBar,
+		LiveSampleRate:  cfg.Learning.LiveSampleRate,
+		Window:          cfg.Learning.Window,
+		TTLMin:          cfg.Learning.TTLMin.D(),
+		TTLMax:          cfg.Learning.TTLMax.D(),
+	}, modesReg, metrics, log)
+
+	h := proxy.New(reg, cls, paths, group, metrics, log, eng)
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -107,7 +123,9 @@ func main() {
 		"tool_mode", cfg.Routes.Tool.Mode,
 		"semantic_mode", cfg.Routes.Semantic.Mode,
 		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
-		slog.String("version", "m5"),
+		"drift_bar", cfg.Learning.DriftBar,
+		"live_sample_rate", cfg.Learning.LiveSampleRate,
+		slog.String("version", "m6"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)

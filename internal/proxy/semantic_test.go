@@ -56,7 +56,7 @@ func TestSemanticLiveHitThroughProxy(t *testing.T) {
 		cache.PathSemantic: cache.ModeLive, // promoted to live for this test
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(reg, classifier.New(modes), paths, coalesce.New(), obs.NewMetrics(), log)
+	h := New(reg, classifier.New(cache.NewModes(modes)), paths, coalesce.New(), obs.NewMetrics(), log, nil)
 	router := chi.NewRouter()
 	h.Mount(router)
 	srv := httptest.NewServer(router)

@@ -98,44 +98,58 @@ func NewHybrid(emb embed.Embedder, newIndex func() store.VectorIndex, kv store.K
 func (p *Path) Name() cache.Name { return cache.PathSemantic }
 
 var _ cache.Path = (*Path)(nil)
+var _ cache.Scored = (*Path)(nil)
 
 // Lookup selects the best candidate for req (cosine-only or hybrid) and returns
 // the stored response when its cosine similarity meets the threshold.
 func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, bool, error) {
-	c := p.corpus(nsKey(req), false)
-	if c == nil {
-		return nil, false, nil
+	resp, cos, had, err := p.LookupScored(ctx, req)
+	if err != nil || !had {
+		return nil, false, err
 	}
-	qtext := queryText(req)
-	vec, err := p.emb.Embed(qtext)
-	if err != nil {
-		return nil, false, fmt.Errorf("semantic: embed: %w", err)
-	}
-	cosineHits := c.vec.Search(vec, p.topK)
-	if len(cosineHits) == 0 {
-		return nil, false, nil
-	}
-
-	id, cos := p.selectBest(req, qtext, cosineHits, c)
 	// Cosine is the trusted confidence signal in both modes: never serve a
 	// zero/negative or below-threshold match (guards against false hits even at
 	// a pathologically low threshold).
 	if cos <= 0 || cos < p.threshold {
 		return nil, false, nil
 	}
+	return resp, true, nil
+}
+
+// LookupScored selects the best candidate for req and returns it with its cosine
+// score WITHOUT applying the serve threshold (cache.Scored). The shadow layer
+// uses this to compare a would-be hit against the real upstream response and to
+// calibrate thresholds. hadCandidate is false on a clean miss (empty namespace,
+// no neighbours, or index/store skew).
+func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, float64, bool, error) {
+	c := p.corpus(nsKey(req), false)
+	if c == nil {
+		return nil, 0, false, nil
+	}
+	qtext := queryText(req)
+	vec, err := p.emb.Embed(qtext)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("semantic: embed: %w", err)
+	}
+	cosineHits := c.vec.Search(vec, p.topK)
+	if len(cosineHits) == 0 {
+		return nil, 0, false, nil
+	}
+
+	id, cos := p.selectBest(req, qtext, cosineHits, c)
 
 	raw, ok, err := p.kv.Get(ctx, valueKey(id))
 	if err != nil {
-		return nil, false, fmt.Errorf("semantic: get %q: %w", id, err)
+		return nil, cos, false, fmt.Errorf("semantic: get %q: %w", id, err)
 	}
 	if !ok {
-		return nil, false, nil // index/store skew: miss
+		return nil, cos, false, nil // index/store skew: miss
 	}
 	var resp provider.CanonicalResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, false, fmt.Errorf("semantic: unmarshal %q: %w", id, err)
+		return nil, cos, false, fmt.Errorf("semantic: unmarshal %q: %w", id, err)
 	}
-	return &resp, true, nil
+	return &resp, cos, true, nil
 }
 
 // selectBest returns the chosen candidate id and its cosine similarity. In

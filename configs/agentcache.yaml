@@ -66,6 +66,17 @@ patterns:
     ttl: 2s
     jitter: true
 
+# Shadow/learning & safety layer (PLAN.md §10).
+learning:
+  target_match_rate: 0.995 # threshold learner calibrates to this precision
+  min_support: 50 # min samples before a learned threshold / drift action
+  fp_budget: 0.01 # adaptive-TTL projected false-positive ceiling
+  drift_bar: 0.98 # live match-rate below which a route auto-demotes to shadow
+  live_sample_rate: 0.05 # fraction of live hits re-checked upstream (permanent shadow sample)
+  window: 500 # per-route rolling sample capacity
+  ttl_min: 1m
+  ttl_max: 1h
+
 auth:
   mode: passthrough # or proxy_keys
 

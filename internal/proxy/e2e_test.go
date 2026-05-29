@@ -107,7 +107,7 @@ func TestEndToEndAllProviders(t *testing.T) {
 	paths := map[cache.Name]cache.Path{cache.PathTool: tool.New(kv, time.Minute)}
 	modes := map[cache.Name]cache.Mode{cache.PathTool: cache.ModeLive, cache.PathSemantic: cache.ModeShadow}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(reg, classifier.New(modes), paths, coalesce.New(), obs.NewMetrics(), log)
+	h := New(reg, classifier.New(cache.NewModes(modes)), paths, coalesce.New(), obs.NewMetrics(), log, nil)
 	router := chi.NewRouter()
 	h.Mount(router)
 	srv := httptest.NewServer(router)
@@ -173,7 +173,7 @@ func TestEndToEndMissingCredentialUnauthorized(t *testing.T) {
 	paths := map[cache.Name]cache.Path{cache.PathTool: tool.New(kv, time.Minute)}
 	modes := map[cache.Name]cache.Mode{cache.PathTool: cache.ModeLive}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(reg, classifier.New(modes), paths, coalesce.New(), obs.NewMetrics(), log)
+	h := New(reg, classifier.New(cache.NewModes(modes)), paths, coalesce.New(), obs.NewMetrics(), log, nil)
 	router := chi.NewRouter()
 	h.Mount(router)
 	srv := httptest.NewServer(router)

@@ -18,6 +18,7 @@ type Config struct {
 	Providers map[string]Provider `yaml:"providers"`
 	Routes    Routes              `yaml:"routes"`
 	Patterns  Patterns            `yaml:"patterns"`
+	Learning  Learning            `yaml:"learning"`
 	Auth      Auth                `yaml:"auth"`
 	Tenancy   Tenancy             `yaml:"tenancy"`
 	Dashboard Dashboard           `yaml:"dashboard"`
@@ -112,6 +113,32 @@ type FailureCache struct {
 	Jitter bool     `yaml:"jitter"`
 }
 
+// Learning configures the shadow/learning & safety layer (PLAN.md §10): the
+// threshold learner, adaptive TTL, drift auto-demote, and the permanent shadow
+// sampling on live routes.
+type Learning struct {
+	// TargetMatchRate is the precision the threshold learner calibrates to: it
+	// picks the lowest similarity whose match-rate clears this bar (default 0.995).
+	TargetMatchRate float64 `yaml:"target_match_rate"`
+	// MinSupport is the minimum number of samples on a route before a learned
+	// threshold or a drift demotion is acted on (default 50).
+	MinSupport int `yaml:"min_support"`
+	// FPBudget is the projected false-positive ceiling the adaptive-TTL controller
+	// keeps under when sizing TTLs (default 0.01).
+	FPBudget float64 `yaml:"fp_budget"`
+	// DriftBar is the live match-rate below which a route is auto-demoted to
+	// shadow (default 0.98).
+	DriftBar float64 `yaml:"drift_bar"`
+	// LiveSampleRate is the fraction of live hits re-checked against upstream to
+	// feed drift detection — the permanent shadow sample (default 0.05).
+	LiveSampleRate float64 `yaml:"live_sample_rate"`
+	// Window is the per-route rolling sample capacity (default 500).
+	Window int `yaml:"window"`
+	// TTLMin / TTLMax bound the adaptive TTL (defaults 1m / 1h).
+	TTLMin Duration `yaml:"ttl_min"`
+	TTLMax Duration `yaml:"ttl_max"`
+}
+
 // Duration is a time.Duration that (un)marshals from human-friendly strings
 // such as "5m" or "24h" in YAML, falling back to a bare integer interpreted as
 // nanoseconds. yaml.v3 has no native duration-string support, so this type
@@ -182,6 +209,16 @@ func Default() Config {
 			ReasoningNormalize: true,
 			ToolSelection:      ToolSelection{Mode: ModeLive, Threshold: "learned", ShadowSample: 0.05},
 			FailureCache:       FailureCache{Mode: ModeOff, TTL: Duration(2 * time.Second), Jitter: true},
+		},
+		Learning: Learning{
+			TargetMatchRate: 0.995,
+			MinSupport:      50,
+			FPBudget:        0.01,
+			DriftBar:        0.98,
+			LiveSampleRate:  0.05,
+			Window:          500,
+			TTLMin:          Duration(time.Minute),
+			TTLMax:          Duration(time.Hour),
 		},
 		Auth:      Auth{Mode: "passthrough"},
 		Tenancy:   Tenancy{NamespaceCache: true},

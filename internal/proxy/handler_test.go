@@ -91,10 +91,10 @@ func testProxy(t *testing.T) (proxyURL string, upstreamCalls *int64) {
 	kv := newMemKV()
 	paths := map[cache.Name]cache.Path{cache.PathTool: tool.New(kv, time.Minute)}
 	modes := map[cache.Name]cache.Mode{cache.PathTool: cache.ModeLive, cache.PathSemantic: cache.ModeShadow}
-	cls := classifier.New(modes)
+	cls := classifier.New(cache.NewModes(modes))
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(reg, cls, paths, coalesce.New(), obs.NewMetrics(), log)
+	h := New(reg, cls, paths, coalesce.New(), obs.NewMetrics(), log, nil)
 
 	r := chi.NewRouter()
 	h.Mount(r)

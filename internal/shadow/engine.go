@@ -1,0 +1,140 @@
+package shadow
+
+import (
+	"log/slog"
+	"math/rand/v2"
+	"time"
+
+	"agentcache/internal/cache"
+	"agentcache/internal/obs"
+	"agentcache/internal/provider"
+)
+
+// Config bundles the learning & safety knobs (mirrors config.Learning, PLAN.md §10).
+type Config struct {
+	TargetMatchRate float64       // threshold-learner precision target (e.g. 0.995)
+	MinSupport      int           // min samples before a learned threshold / drift action
+	FPBudget        float64       // adaptive-TTL projected false-positive ceiling
+	DriftBar        float64       // live match-rate below which a route auto-demotes
+	LiveSampleRate  float64       // fraction of live hits re-checked upstream (permanent shadow sample)
+	Window          int           // per-route rolling sample capacity
+	TTLMin          time.Duration // adaptive TTL lower bound
+	TTLMax          time.Duration // adaptive TTL upper bound
+}
+
+// Engine is the shadow/learning facade the proxy talks to. It owns the recorder,
+// threshold learner, adaptive-TTL controller and drift detector, and turns the
+// stream of "would the cache have matched upstream?" observations into calibrated
+// parameters and — on live routes — an auto-demote safety net.
+//
+// It never serves hits or calls upstreams itself; the proxy feeds it outcomes
+// and consults it for sampling and learned parameters. Safe for concurrent use.
+type Engine struct {
+	rec     *Recorder
+	learner *Learner
+	ttl     *TTLController
+	drift   *Detector
+	cmp     Comparator
+	modes   *cache.Modes
+	metrics *obs.Metrics
+	log     *slog.Logger
+
+	sampleRate float64
+}
+
+// NewEngine wires the learning subsystem from cfg. modes is the runtime mode
+// registry the drift detector demotes through; metrics and log may be nil.
+func NewEngine(cfg Config, modes *cache.Modes, metrics *obs.Metrics, log *slog.Logger) *Engine {
+	rec := NewRecorder(cfg.Window, sinkFrom(metrics))
+	e := &Engine{
+		rec:        rec,
+		learner:    NewLearner(rec, cfg.TargetMatchRate, cfg.MinSupport),
+		ttl:        NewTTLController(rec, cfg.TTLMin, cfg.TTLMax, cfg.FPBudget, cfg.MinSupport),
+		cmp:        CanonicalComparator{},
+		modes:      modes,
+		metrics:    metrics,
+		log:        log,
+		sampleRate: cfg.LiveSampleRate,
+	}
+	e.drift = NewDetector(rec, modes, cfg.DriftBar, cfg.MinSupport, e.onDemote)
+	return e
+}
+
+// onDemote is the drift detector's alert: a live route fell below the match-rate
+// bar and was reverted to shadow. We log it loudly; the metric is bumped via the
+// divergence counter on the mismatches that triggered it.
+func (e *Engine) onDemote(route Route, matchRate float64, n int) {
+	if e.log != nil {
+		e.log.Warn("route auto-demoted to shadow (drift)",
+			"path", route.Path, "provider", route.Provider, "model", route.Model,
+			"tenant", route.Tenant, "match_rate", matchRate, "samples", n)
+	}
+}
+
+// RecordDivergence records a SHADOW-mode observation: the candidate the lane
+// would have served (cand/sim/had) versus the real upstream response. It is the
+// calibration signal for the threshold learner. Observations with no candidate
+// (had==false) carry no signal and are dropped.
+func (e *Engine) RecordDivergence(route Route, reqHash string, cand *provider.CanonicalResponse, sim float64, had bool, real *provider.CanonicalResponse, latencyDelta time.Duration) {
+	if !had {
+		return
+	}
+	match := e.cmp.Match(cand, real)
+	e.rec.Add(Record{
+		TS: time.Now(), Route: route, ReqHash: reqHash,
+		Similarity: sim, Match: match, LatencyDelta: latencyDelta,
+	})
+	e.note("shadow divergence", route, sim, match)
+}
+
+// ShouldSampleLive reports whether a live hit should be re-checked against
+// upstream — the permanent shadow sample that feeds drift detection. It is
+// probabilistic (LiveSampleRate) and only meaningful for approximate routes.
+func (e *Engine) ShouldSampleLive() bool {
+	return e.sampleRate > 0 && rand.Float64() < e.sampleRate
+}
+
+// ObserveLiveSample records a drift observation for a LIVE route: the served
+// cached response versus a freshly fetched real response. It feeds the drift
+// detector, which may auto-demote the route to shadow.
+func (e *Engine) ObserveLiveSample(route Route, reqHash string, served *provider.CanonicalResponse, sim float64, real *provider.CanonicalResponse, latencyDelta time.Duration) {
+	match := e.cmp.Match(served, real)
+	e.drift.Observe(Record{
+		TS: time.Now(), Route: route, ReqHash: reqHash,
+		Similarity: sim, Match: match, LatencyDelta: latencyDelta,
+	})
+	e.note("live shadow sample", route, sim, match)
+}
+
+func (e *Engine) note(msg string, route Route, sim float64, match bool) {
+	if !match && e.metrics != nil {
+		e.metrics.ShadowDivergence.Inc()
+	}
+	if e.log != nil {
+		e.log.Info(msg,
+			"path", route.Path, "provider", route.Provider, "model", route.Model,
+			"tenant", route.Tenant, "similarity", sim, "match", match)
+	}
+}
+
+// LearnedThreshold returns the calibrated serve threshold for route and whether
+// one could be derived from the current sample (PLAN.md §10). Consumed by the
+// dashboard and by promotion decisions.
+func (e *Engine) LearnedThreshold(route Route) (float64, bool) { return e.learner.Threshold(route) }
+
+// SuggestTTL returns the adaptive TTL for route given its configured base TTL.
+func (e *Engine) SuggestTTL(route Route, base time.Duration) time.Duration {
+	return e.ttl.TTL(route, base)
+}
+
+// MatchRate exposes the current rolling match-rate and sample count for route.
+func (e *Engine) MatchRate(route Route) (float64, int) { return e.rec.MatchRate(route) }
+
+// metricsSink forwards every divergence record's slog-worthy outcome; we keep it
+// minimal (the counter is bumped in note()), but the Sink seam lets a bbolt /
+// dashboard persister (M10) attach without touching the hot path.
+type metricsSink struct{}
+
+func (metricsSink) Emit(Record) {}
+
+func sinkFrom(_ *obs.Metrics) Sink { return metricsSink{} }

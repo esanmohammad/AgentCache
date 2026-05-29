@@ -7,13 +7,13 @@ import (
 	"agentcache/internal/provider"
 )
 
-// liveModes is a fully-populated mode map used by tests that care about the mode
-// being propagated rather than defaulted.
-func liveModes() map[cache.Name]cache.Mode {
-	return map[cache.Name]cache.Mode{
+// liveModes is a fully-populated mode registry used by tests that care about the
+// mode being propagated rather than defaulted.
+func liveModes() *cache.Modes {
+	return cache.NewModes(map[cache.Name]cache.Mode{
 		cache.PathTool:     cache.ModeLive,
 		cache.PathSemantic: cache.ModeShadow,
-	}
+	})
 }
 
 // toolUseMsg builds a minimal assistant message containing a tool_use block.
@@ -190,7 +190,7 @@ func TestClassify_ModeMapRespected(t *testing.T) {
 		cache.PathTool:     cache.ModeShadow,
 		cache.PathSemantic: cache.ModeLive,
 	}
-	c := New(modes)
+	c := New(cache.NewModes(modes))
 
 	toolReq := &provider.CanonicalRequest{
 		Tools:    []provider.Tool{sampleTool()},
@@ -222,7 +222,7 @@ func TestClassify_EmptyModesDefaultsToOff(t *testing.T) {
 
 	for _, m := range maps {
 		t.Run(m.name, func(t *testing.T) {
-			c := New(m.modes)
+			c := New(cache.NewModes(m.modes))
 
 			toolReq := &provider.CanonicalRequest{
 				Tools:    []provider.Tool{sampleTool()},

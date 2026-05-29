@@ -16,18 +16,19 @@ import (
 )
 
 // Classifier maps a canonical request to a cache.Decision using an ordered,
-// first-match rule set. It is configured once with a per-path mode map and is
-// safe for concurrent use: Classify reads the map without mutating it.
+// first-match rule set. It is configured once with a runtime mode registry and
+// is safe for concurrent use: Classify only reads the registry.
 type Classifier struct {
-	// modes is the per-path mode lookup. A path absent from the map is treated
-	// as cache.ModeOff (always forward upstream).
-	modes map[cache.Name]cache.Mode
+	// modes resolves the effective mode for the chosen (path, provider, tenant)
+	// route. Drift auto-demote and the dashboard mutate it at runtime, so the
+	// classifier must consult it per request rather than caching a static map.
+	modes *cache.Modes
 }
 
-// New returns a Classifier that resolves each chosen path's mode from modes. A
-// nil map is acceptable and yields cache.ModeOff for every path. The map is
-// retained by reference; callers should not mutate it after construction.
-func New(modes map[cache.Name]cache.Mode) *Classifier {
+// New returns a Classifier that resolves each chosen path's mode from the given
+// registry per (path, provider, tenant). A nil registry yields cache.ModeOff for
+// every route.
+func New(modes *cache.Modes) *Classifier {
 	return &Classifier{modes: modes}
 }
 
@@ -42,19 +43,24 @@ func New(modes map[cache.Name]cache.Mode) *Classifier {
 // cache.ModeOff when the path has no entry in the mode map. The Key field is
 // left empty; it is populated by the caller after path-specific keying.
 func (c *Classifier) Classify(req *provider.CanonicalRequest) cache.Decision {
+	path := cache.PathSemantic
 	if hasTools(req) && recentToolUse(req) {
-		return cache.Decision{Path: cache.PathTool, Mode: c.mode(cache.PathTool)}
+		path = cache.PathTool
 	}
-	return cache.Decision{Path: cache.PathSemantic, Mode: c.mode(cache.PathSemantic)}
+	return cache.Decision{Path: path, Mode: c.mode(path, req)}
 }
 
-// mode returns the configured mode for name, or cache.ModeOff when name is not
-// present in the mode map (including when the map itself is nil).
-func (c *Classifier) mode(name cache.Name) cache.Mode {
-	if m, ok := c.modes[name]; ok {
-		return m
+// mode returns the effective mode for the chosen path on req's route, or
+// cache.ModeOff when no registry is configured.
+func (c *Classifier) mode(name cache.Name, req *provider.CanonicalRequest) cache.Mode {
+	if c.modes == nil {
+		return cache.ModeOff
 	}
-	return cache.ModeOff
+	var prov, tenant string
+	if req != nil {
+		prov, tenant = string(req.Provider), req.Tenant
+	}
+	return c.modes.Mode(name, prov, tenant)
 }
 
 // hasTools reports whether the request declares at least one tool. A nil request

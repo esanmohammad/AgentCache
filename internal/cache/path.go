@@ -37,6 +37,21 @@ type Path interface {
 	Store(ctx context.Context, req *provider.CanonicalRequest, resp *provider.CanonicalResponse) error
 }
 
+// Scored is an optional Path capability: it reports the retrieval confidence of
+// the candidate it would serve, even when that candidate is below the live serve
+// threshold. The shadow/learning subsystem (PLAN.md §10) uses this score to
+// calibrate thresholds and to compare a would-be hit against the real upstream
+// response. Exact lanes with no meaningful similarity score need not implement it.
+type Scored interface {
+	Path
+	// LookupScored returns the best candidate for req, its retrieval score (e.g.
+	// cosine similarity), and whether any candidate exists. Unlike Lookup it does
+	// NOT apply the serve threshold: hadCandidate reports whether the lane found
+	// anything at all, and resp/score describe that best candidate so a shadow
+	// comparison can be made regardless of the live gate.
+	LookupScored(ctx context.Context, req *provider.CanonicalRequest) (resp *provider.CanonicalResponse, score float64, hadCandidate bool, err error)
+}
+
 // Decision is the classifier's verdict for a request.
 type Decision struct {
 	Path Name
