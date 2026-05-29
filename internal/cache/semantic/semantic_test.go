@@ -148,3 +148,25 @@ func TestSemantic_EmptyNamespaceMisses(t *testing.T) {
 		t.Fatalf("lookup on empty index: hit=%v err=%v", hit, err)
 	}
 }
+
+// TestSemantic_ConcurrentStoreLookupNoRace hammers Store and Lookup on the SAME
+// namespace from many goroutines; run with -race it guards the per-corpus docs
+// map against concurrent read/write.
+func TestSemantic_ConcurrentStoreLookupNoRace(t *testing.T) {
+	ctx := context.Background()
+	p := NewHybrid(embed.NewBag(64), func() store.VectorIndex { return store.NewBrute(64) }, newMemKV(), 0.5, time.Minute, nil, 0)
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		i := i
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = p.Store(ctx, req("t1", "gpt-4o", fmt.Sprintf("query number %d about systems", i)), resp("r"))
+		}()
+		go func() {
+			defer wg.Done()
+			_, _, _ = p.Lookup(ctx, req("t1", "gpt-4o", fmt.Sprintf("query number %d about systems", i)))
+		}()
+	}
+	wg.Wait()
+}

@@ -1,21 +1,27 @@
 // Package semantic implements the Tier-3 confidence-gated cache (PLAN.md §7.4).
 //
-// A request is reduced to its query text, embedded, and matched against an
-// approximate-nearest-neighbour index scoped to the request's
-// (tenant, provider, model). A stored response is served only when the best
-// match's cosine similarity is at or above a per-route threshold; below it the
-// lane reports a clean miss. Scoping by tenant+provider+model is structural:
-// each namespace has its own index, so a lookup can never even see — let alone
-// return — another tenant's or model's entry.
+// A request is reduced to its query text and matched against a per-namespace
+// corpus scoped to the request's (tenant, provider, model). Scoping is
+// structural — each namespace has its own indexes, so a lookup can never even
+// see, let alone return, another tenant's or model's entry.
 //
-// This milestone (M4) ships embedding + ANN + confidence gating. Hybrid
-// retrieval (BM25 + RRF + reranker) is M5.
+// Two retrieval modes share the same gate:
+//   - cosine-only (M4): embed the query, take the nearest neighbour by cosine.
+//   - hybrid (M5): combine the embedding neighbours with BM25 lexical neighbours
+//     via Reciprocal Rank Fusion, then rerank the fused candidates with a
+//     feature model to pick the best one.
+//
+// In both modes a response is served only when the selected candidate's cosine
+// similarity meets the per-route threshold (cosine is the trusted, calibrated
+// confidence signal); hybrid changes which candidate is selected, never the
+// safety floor.
 package semantic
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +35,22 @@ import (
 
 const defaultTopK = 10
 
+// docMeta holds the per-document signals the hybrid reranker needs.
+type docMeta struct {
+	tokens  []string
+	toolSet []string
+}
+
+// corpus is one namespace's retrieval state. vec and bm25 are individually
+// concurrency-safe; mu guards the docs map (read in selectBest, written in
+// Store) against concurrent request goroutines.
+type corpus struct {
+	vec  store.VectorIndex
+	bm25 *BM25 // nil in cosine-only mode
+	mu   sync.RWMutex
+	docs map[string]*docMeta // populated in hybrid mode; guarded by mu
+}
+
 // Path is the semantic cache lane. It implements cache.Path.
 type Path struct {
 	emb       embed.Embedder
@@ -38,23 +60,38 @@ type Path struct {
 	ttl       time.Duration
 	topK      int
 
+	hybrid   bool
+	reranker Reranker
+	rrfC     float64
+
 	mu      sync.Mutex
-	indexes map[string]store.VectorIndex // per (tenant|provider|model)
+	corpora map[string]*corpus
 }
 
-// New builds a semantic path. emb produces query embeddings; newIndex builds a
-// fresh per-namespace vector index; kv stores the cached responses; threshold
-// is the minimum cosine similarity to serve a hit; ttl bounds stored responses.
+// New builds a cosine-only semantic path (M4). emb produces query embeddings;
+// newIndex builds a fresh per-namespace vector index; kv stores cached
+// responses; threshold is the minimum cosine similarity to serve; ttl bounds
+// stored responses.
 func New(emb embed.Embedder, newIndex func() store.VectorIndex, kv store.KV, threshold float64, ttl time.Duration) *Path {
 	return &Path{
-		emb:       emb,
-		newIndex:  newIndex,
-		kv:        kv,
-		threshold: threshold,
-		ttl:       ttl,
-		topK:      defaultTopK,
-		indexes:   make(map[string]store.VectorIndex),
+		emb: emb, newIndex: newIndex, kv: kv,
+		threshold: threshold, ttl: ttl, topK: defaultTopK,
+		corpora: make(map[string]*corpus),
 	}
+}
+
+// NewHybrid builds a hybrid semantic path (M5): cosine + BM25 fused by RRF and
+// reranked. The cosine threshold still gates serving. A nil reranker uses
+// DefaultReranker; rrfC<=0 uses the default RRF constant.
+func NewHybrid(emb embed.Embedder, newIndex func() store.VectorIndex, kv store.KV, threshold float64, ttl time.Duration, reranker Reranker, rrfC float64) *Path {
+	if reranker == nil {
+		reranker = DefaultReranker()
+	}
+	p := New(emb, newIndex, kv, threshold, ttl)
+	p.hybrid = true
+	p.reranker = reranker
+	p.rrfC = rrfC
+	return p
 }
 
 // Name reports the cache path identity.
@@ -62,41 +99,109 @@ func (p *Path) Name() cache.Name { return cache.PathSemantic }
 
 var _ cache.Path = (*Path)(nil)
 
-// Lookup embeds req's query text and returns the stored response for the
-// nearest neighbour whose similarity meets the threshold; otherwise a miss.
+// Lookup selects the best candidate for req (cosine-only or hybrid) and returns
+// the stored response when its cosine similarity meets the threshold.
 func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, bool, error) {
-	idx := p.index(nsKey(req), false)
-	if idx == nil {
+	c := p.corpus(nsKey(req), false)
+	if c == nil {
 		return nil, false, nil
 	}
-	vec, err := p.emb.Embed(queryText(req))
+	qtext := queryText(req)
+	vec, err := p.emb.Embed(qtext)
 	if err != nil {
 		return nil, false, fmt.Errorf("semantic: embed: %w", err)
 	}
-	hits := idx.Search(vec, p.topK)
-	// Score <= 0 (a zero-norm/empty query, or an orthogonal/opposite match) is
-	// never a real hit, regardless of how low the threshold is configured.
-	if len(hits) == 0 || hits[0].Score <= 0 || float64(hits[0].Score) < p.threshold {
+	cosineHits := c.vec.Search(vec, p.topK)
+	if len(cosineHits) == 0 {
 		return nil, false, nil
 	}
-	raw, ok, err := p.kv.Get(ctx, valueKey(hits[0].ID))
+
+	id, cos := p.selectBest(req, qtext, cosineHits, c)
+	// Cosine is the trusted confidence signal in both modes: never serve a
+	// zero/negative or below-threshold match (guards against false hits even at
+	// a pathologically low threshold).
+	if cos <= 0 || cos < p.threshold {
+		return nil, false, nil
+	}
+
+	raw, ok, err := p.kv.Get(ctx, valueKey(id))
 	if err != nil {
-		return nil, false, fmt.Errorf("semantic: get %q: %w", hits[0].ID, err)
+		return nil, false, fmt.Errorf("semantic: get %q: %w", id, err)
 	}
 	if !ok {
-		return nil, false, nil // index/store skew: treat as miss
+		return nil, false, nil // index/store skew: miss
 	}
 	var resp provider.CanonicalResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, false, fmt.Errorf("semantic: unmarshal %q: %w", hits[0].ID, err)
+		return nil, false, fmt.Errorf("semantic: unmarshal %q: %w", id, err)
 	}
 	return &resp, true, nil
 }
 
-// Store embeds req's query text, indexes it under the request's namespace, and
-// persists resp for future lookups.
+// selectBest returns the chosen candidate id and its cosine similarity. In
+// cosine-only mode it is simply the top cosine hit; in hybrid mode it fuses
+// cosine and BM25 rankings with RRF and reranks the fused candidates.
+func (p *Path) selectBest(req *provider.CanonicalRequest, qtext string, cosineHits []store.Hit, c *corpus) (id string, cosine float64) {
+	cosByID := make(map[string]float64, len(cosineHits))
+	cosList := make([]Scored, len(cosineHits))
+	for i, h := range cosineHits {
+		cosByID[h.ID] = float64(h.Score)
+		cosList[i] = Scored{ID: h.ID, Score: float64(h.Score)}
+	}
+
+	if !p.hybrid || c.bm25 == nil {
+		return cosineHits[0].ID, float64(cosineHits[0].Score)
+	}
+
+	qtokens := embed.Tokenize(qtext)
+	bm25Hits := c.bm25.Search(qtokens, p.topK)
+	bm25ByID := make(map[string]float64, len(bm25Hits))
+	var maxBM25 float64
+	for _, s := range bm25Hits {
+		bm25ByID[s.ID] = s.Score
+		if s.Score > maxBM25 {
+			maxBM25 = s.Score
+		}
+	}
+
+	fused := RRF(p.rrfC, cosList, bm25Hits)
+	if len(fused) > p.topK {
+		fused = fused[:p.topK]
+	}
+
+	qset := toolSetOf(req)
+	bestID, bestCos, bestScore := cosineHits[0].ID, float64(cosineHits[0].Score), -1.0
+	c.mu.RLock()
+	for _, cand := range fused {
+		cos := cosByID[cand.ID]
+		var bm float64
+		if maxBM25 > 0 {
+			bm = bm25ByID[cand.ID] / maxBM25
+		}
+		var lenR, pfx, toolM float64 = 0, 0, 0
+		// docMeta pointers are immutable once stored (Store replaces, never
+		// mutates), so reading under RLock and using outside is safe.
+		if dm := c.docs[cand.ID]; dm != nil {
+			lenR = lenRatio(qtokens, dm.tokens)
+			pfx = prefixOverlap(qtokens, dm.tokens)
+			toolM = boolf(equalStrings(qset, dm.toolSet))
+		}
+		s := p.reranker.Score(Features{
+			Cosine: clamp01(cos), BM25: bm, LenRatio: lenR,
+			PrefixOverlap: pfx, ToolSetMatch: toolM, SameModel: 1,
+		})
+		if s > bestScore {
+			bestScore, bestID, bestCos = s, cand.ID, cos
+		}
+	}
+	c.mu.RUnlock()
+	return bestID, bestCos
+}
+
+// Store indexes req's query under its namespace and persists resp.
 func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *provider.CanonicalResponse) error {
-	vec, err := p.emb.Embed(queryText(req))
+	qtext := queryText(req)
+	vec, err := p.emb.Embed(qtext)
 	if err != nil {
 		return fmt.Errorf("semantic: embed: %w", err)
 	}
@@ -113,30 +218,42 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	if err := p.kv.Set(ctx, valueKey(id), b, p.ttl); err != nil {
 		return fmt.Errorf("semantic: set %q: %w", id, err)
 	}
-	p.index(ns, true).Add(id, vec, map[string]string{
+	c := p.corpus(ns, true)
+	c.vec.Add(id, vec, map[string]string{
 		"tenant": req.Tenant, "provider": string(req.Provider), "model": req.Model,
 	})
+	if p.hybrid {
+		tokens := embed.Tokenize(qtext)
+		c.bm25.Add(id, tokens)
+		dm := &docMeta{tokens: tokens, toolSet: toolSetOf(req)}
+		c.mu.Lock()
+		c.docs[id] = dm
+		c.mu.Unlock()
+	}
 	return nil
 }
 
-// index returns the vector index for ns, optionally creating it.
-func (p *Path) index(ns string, create bool) store.VectorIndex {
+// corpus returns the namespace's corpus, optionally creating it.
+func (p *Path) corpus(ns string, create bool) *corpus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	idx := p.indexes[ns]
-	if idx == nil && create {
-		idx = p.newIndex()
-		p.indexes[ns] = idx
+	c := p.corpora[ns]
+	if c == nil && create {
+		c = &corpus{vec: p.newIndex()}
+		if p.hybrid {
+			c.bm25 = NewBM25()
+			c.docs = make(map[string]*docMeta)
+		}
+		p.corpora[ns] = c
 	}
-	return idx
+	return c
 }
 
-// nsKey isolates the vector space per tenant, provider and model. It uses a
-// length-prefixed encoding so the join is injective regardless of which bytes
+// nsKey isolates the vector space per tenant, provider and model with a
+// length-prefixed encoding, so the join is injective regardless of which bytes
 // appear in the (client-controlled, unsanitized) model — no value can straddle
-// a separator to collide two distinct (tenant, provider, model) triples. This
-// is the cardinal isolation property; it must hold by construction, not by
-// accident of the current enum/tenant shapes.
+// a separator to collide two distinct triples. This is the cardinal isolation
+// property; it must hold by construction.
 func nsKey(req *provider.CanonicalRequest) string {
 	return fmt.Sprintf("%d:%s%d:%s%d:%s",
 		len(req.Tenant), req.Tenant,
@@ -146,9 +263,9 @@ func nsKey(req *provider.CanonicalRequest) string {
 
 func valueKey(id string) string { return "sem:" + id }
 
-// queryText reduces a request to the text used for semantic matching: all text
-// blocks from the system prompt and messages, plus tool-result content, joined
-// in order. The embedder handles lowercasing and tokenization.
+// queryText reduces a request to the text used for matching: text blocks from
+// the system prompt and messages, tool-result content, and tool calls (name +
+// args), joined in order.
 func queryText(req *provider.CanonicalRequest) string {
 	var sb strings.Builder
 	writeBlocks := func(blocks []provider.Block) {
@@ -161,9 +278,6 @@ func queryText(req *provider.CanonicalRequest) string {
 				sb.WriteString(b.Content)
 				sb.WriteByte(' ')
 			case provider.BlockToolUse:
-				// Include the tool call so two requests that differ only in the
-				// invoked tool or its arguments are distinguishable (symmetric
-				// with tool_result, which is also included).
 				sb.WriteString(b.ToolName)
 				sb.WriteByte(' ')
 				sb.Write(b.Input)
@@ -176,4 +290,78 @@ func queryText(req *provider.CanonicalRequest) string {
 		writeBlocks(m.Content)
 	}
 	return sb.String()
+}
+
+// ---- reranker feature helpers ----
+
+func clamp01(x float64) float64 {
+	if x < 0 {
+		return 0
+	}
+	if x > 1 {
+		return 1
+	}
+	return x
+}
+
+func boolf(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func lenRatio(a, b []string) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	lo, hi := len(a), len(b)
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	return float64(lo) / float64(hi)
+}
+
+func prefixOverlap(a, b []string) float64 {
+	n := min(len(a), len(b))
+	if n == 0 {
+		return 0
+	}
+	common := 0
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			break
+		}
+		common++
+	}
+	return float64(common) / float64(max(len(a), len(b)))
+}
+
+// toolSetOf returns the sorted, de-duplicated tool names exposed by req.
+func toolSetOf(req *provider.CanonicalRequest) []string {
+	if len(req.Tools) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(req.Tools))
+	out := make([]string, 0, len(req.Tools))
+	for _, t := range req.Tools {
+		if !seen[t.Name] {
+			seen[t.Name] = true
+			out = append(out, t.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

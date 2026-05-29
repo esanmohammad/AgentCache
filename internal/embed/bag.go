@@ -36,7 +36,7 @@ func (b *BagEmbedder) Dim() int { return b.dim }
 // text yields a zero vector (cosine 0 against everything).
 func (b *BagEmbedder) Embed(text string) ([]float32, error) {
 	vec := make([]float32, b.dim)
-	for _, tok := range tokenize(text) {
+	for _, tok := range Tokenize(text) {
 		idx := hash32(tok) % uint32(b.dim)
 		// Independent sign hash keeps the feature mapping unbiased.
 		if hash32("\x00sign\x00"+tok)&1 == 0 {
@@ -57,8 +57,10 @@ func hash32(s string) uint32 {
 	return h.Sum32()
 }
 
-// tokenize lowercases and splits on any non-alphanumeric rune.
-func tokenize(text string) []string {
+// Tokenize lowercases text and splits it on any non-alphanumeric rune. It is
+// the shared tokenizer for both the bag embedder and the BM25 lexical index, so
+// the two operate on the same token stream.
+func Tokenize(text string) []string {
 	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	})

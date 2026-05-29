@@ -59,13 +59,17 @@ func main() {
 		dim = 384
 	}
 	emb := embed.NewBag(dim)
-	semanticPath := semantic.New(
-		emb,
-		func() store.VectorIndex { return store.NewBrute(dim) },
-		kv,
-		cfg.Routes.Semantic.Threshold,
-		cfg.Routes.Semantic.TTL.D(),
-	)
+	newIndex := func() store.VectorIndex { return store.NewBrute(dim) }
+	semThreshold := cfg.Routes.Semantic.Threshold
+	semTTL := cfg.Routes.Semantic.TTL.D()
+
+	var semanticPath cache.Path
+	if cfg.Routes.Semantic.Hybrid.BM25 {
+		// Hybrid (M5): cosine + BM25 fused by RRF, reranked.
+		semanticPath = semantic.NewHybrid(emb, newIndex, kv, semThreshold, semTTL, semantic.DefaultReranker(), 0)
+	} else {
+		semanticPath = semantic.New(emb, newIndex, kv, semThreshold, semTTL)
+	}
 	paths := map[cache.Name]cache.Path{
 		cache.PathTool:     tool.New(kv, cfg.Routes.Tool.TTL.D()),
 		cache.PathSemantic: semanticPath,
@@ -102,7 +106,8 @@ func main() {
 		"l2", cfg.Storage.L2.Path,
 		"tool_mode", cfg.Routes.Tool.Mode,
 		"semantic_mode", cfg.Routes.Semantic.Mode,
-		slog.String("version", "m4"),
+		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
+		slog.String("version", "m5"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)
