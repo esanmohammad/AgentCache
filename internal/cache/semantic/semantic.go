@@ -26,6 +26,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/keying"
 	"agentcache/internal/embed"
@@ -70,9 +72,51 @@ type Path struct {
 	// yet, in which case the static threshold is used. Read-only after wiring.
 	thresholdFn ThresholdFunc
 
+	// dist, when set (distributed mode, PLAN.md §8), replicates locally-stored
+	// vectors to the shared store and hydrates a namespace's vectors from it the
+	// first time this instance looks the namespace up. nil = single-binary mode
+	// (purely in-process indexes). Read-only after wiring.
+	dist Distributor
+
 	mu      sync.Mutex
 	corpora map[string]*corpus
+
+	// hydration de-dups and gates first-touch namespace hydration in distributed
+	// mode. hydGroup coalesces concurrent first lookups of a cold namespace into a
+	// single Redis fan (no thundering herd) and makes the others WAIT for it (no
+	// false miss on a half-populated corpus); hydrated records the namespaces that
+	// hydrated SUCCESSFULLY, so a transient backend error simply retries on the
+	// next lookup rather than permanently blinding the instance.
+	hydGroup singleflight.Group
+	hydMu    sync.Mutex
+	hydrated map[string]bool
 }
+
+// Distributor shares the per-namespace vector index across proxy instances
+// (PLAN.md §8). It is implemented by store.RedisVectorReplicator and wired in
+// only for distributed deployments; the single-binary build leaves it nil.
+//
+// Response bodies are stored in the shared L2, so a hydrated vector always
+// resolves to a retrievable response. Replication is best-effort by contract: an
+// implementation must not block a cache operation indefinitely on a backend
+// error, and Replicate must not block the request path at all.
+type Distributor interface {
+	// Replicate persists a vector stored locally and makes it discoverable by
+	// peers, with the same TTL as the response body so the two expire together.
+	// It must not block the caller (the implementation runs it asynchronously).
+	// id is the semantic value id ("{ns}#{hash}").
+	Replicate(id string, vec []float32, meta map[string]string, ttl time.Duration)
+	// Hydrate feeds every vector persisted for ns to add, so a namespace written
+	// on one instance becomes searchable on another. It is bounded by ctx and
+	// returns an error if the namespace could not be fully loaded, so the caller
+	// can retry on a later lookup rather than caching a partial/empty corpus.
+	Hydrate(ctx context.Context, ns string, add func(id string, vec []float32, meta map[string]string)) error
+}
+
+// SetDistributor installs the distributed vector replicator (Distributor). Like
+// SetThresholdFunc it must be called during wiring, before the path serves
+// traffic; it is not safe to change concurrently with Lookup/Store.
+func (p *Path) SetDistributor(d Distributor) { p.dist = d }
 
 // ThresholdFunc returns a per-request serve threshold and whether one applies.
 type ThresholdFunc func(req *provider.CanonicalRequest) (float64, bool)
@@ -101,7 +145,8 @@ func New(emb embed.Embedder, newIndex func() store.VectorIndex, kv store.KV, thr
 	return &Path{
 		emb: emb, newIndex: newIndex, kv: kv,
 		threshold: threshold, ttl: ttl, topK: defaultTopK,
-		corpora: make(map[string]*corpus),
+		corpora:  make(map[string]*corpus),
+		hydrated: make(map[string]bool),
 	}
 }
 
@@ -148,7 +193,14 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 // calibrate thresholds. hadCandidate is false on a clean miss (empty namespace,
 // no neighbours, or index/store skew).
 func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, float64, bool, error) {
-	c := p.corpus(nsKey(req), false)
+	ns := nsKey(req)
+	// Distributed mode (PLAN.md §8): a namespace this instance never wrote to may
+	// still hold vectors stored by a peer. ensureHydrated loads them once, exactly
+	// once across concurrent first lookups, and only marks the namespace done on a
+	// successful load — so a transient backend error retries later rather than
+	// caching an empty corpus. It is a no-op in single-binary mode.
+	p.ensureHydrated(ctx, ns)
+	c := p.corpus(ns, false)
 	if c == nil {
 		return nil, 0, false, nil
 	}
@@ -169,7 +221,13 @@ func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest)
 		return nil, cos, false, fmt.Errorf("semantic: get %q: %w", id, err)
 	}
 	if !ok {
-		return nil, cos, false, nil // index/store skew: miss
+		// Index/store skew: the selected vector's response body is gone (expired
+		// from the shared L2, typically). Evict the dead vector from the local
+		// index so it stops being selected on every future lookup — otherwise, in
+		// distributed mode, hydrated-but-expired entries accumulate and degrade the
+		// O(corpus) brute-force search. Then report a miss.
+		p.evict(c, id)
+		return nil, cos, false, nil
 	}
 	var resp provider.CanonicalResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -259,9 +317,18 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 		return fmt.Errorf("semantic: set %q: %w", id, err)
 	}
 	c := p.corpus(ns, true)
-	c.vec.Add(id, vec, map[string]string{
+	meta := map[string]string{
 		"tenant": req.Tenant, "provider": string(req.Provider), "model": req.Model,
-	})
+	}
+	c.vec.Add(id, vec, meta)
+	// Distributed mode: replicate the vector so peers can hydrate this namespace.
+	// The response body is already in the shared L2 (the kv.Set above), so a
+	// hydrated vector always resolves to a retrievable response. Replicate carries
+	// the same TTL as the body so the two expire together (no orphaned vectors),
+	// and is asynchronous so a slow shared store never blocks the request.
+	if p.dist != nil {
+		p.dist.Replicate(id, vec, meta, p.ttl)
+	}
 	if p.hybrid {
 		tokens := embed.Tokenize(qtext)
 		c.bm25.Add(id, tokens)
@@ -307,6 +374,88 @@ func nsKey(req *provider.CanonicalRequest) string {
 		len(req.Provider), req.Provider,
 		len(req.Model), req.Model,
 		len(ts), ts)
+}
+
+// ensureHydrated loads ns's vectors from the shared store exactly once per
+// instance, the first time the namespace is looked up in distributed mode. It is
+// a no-op in single-binary mode (dist == nil) and after a successful hydration.
+//
+// Concurrency: hydGroup coalesces concurrent first-touch calls for the same ns
+// into one Redis fan and blocks the rest until it completes, so (a) there is no
+// thundering herd of SMEMBERS+GETs and (b) no concurrent lookup searches a
+// half-populated corpus and returns a false miss. Only a successful Hydrate marks
+// the namespace done; a transient backend error leaves it unmarked so the next
+// lookup retries instead of permanently serving misses.
+func (p *Path) ensureHydrated(ctx context.Context, ns string) {
+	if p.dist == nil {
+		return
+	}
+	p.hydMu.Lock()
+	done := p.hydrated[ns]
+	p.hydMu.Unlock()
+	if done {
+		return
+	}
+	_, _, _ = p.hydGroup.Do(ns, func() (any, error) {
+		p.hydMu.Lock()
+		done := p.hydrated[ns]
+		p.hydMu.Unlock()
+		if done {
+			return nil, nil
+		}
+		c := p.corpus(ns, true)
+		err := p.dist.Hydrate(ctx, ns, func(id string, vec []float32, meta map[string]string) {
+			c.vec.Add(id, vec, meta)
+		})
+		if err == nil {
+			p.hydMu.Lock()
+			p.hydrated[ns] = true
+			p.hydMu.Unlock()
+		}
+		return nil, nil
+	})
+}
+
+// evict removes a dead entry (one whose response body is gone) from a corpus's
+// indexes so it is never selected again. Safe for concurrent use.
+func (p *Path) evict(c *corpus, id string) {
+	c.vec.Remove(id)
+	if p.hybrid {
+		if c.bm25 != nil {
+			c.bm25.Remove(id)
+		}
+		c.mu.Lock()
+		delete(c.docs, id)
+		c.mu.Unlock()
+	}
+}
+
+// Inject applies a vector pushed by a peer (distributed mode) into this
+// instance's in-process index for the vector's namespace, but only if a corpus
+// for that namespace already exists locally. A namespace with no local corpus is
+// left untouched — it is hydrated wholesale the next time it is looked up — so
+// Inject never creates unbounded empty corpora from broadcast traffic. Safe for
+// concurrent use (corpus lookup and the index Add are individually locked).
+//
+// Like Hydrate, a pushed vector populates only the cosine index, not BM25/docs;
+// cosine is the trusted gate, so a hydrated entry is served on the same safety
+// floor as a locally-stored one, with reranker features defaulting conservatively.
+func (p *Path) Inject(id string, vec []float32, meta map[string]string) {
+	c := p.corpus(nsOfID(id), false)
+	if c == nil {
+		return
+	}
+	c.vec.Add(id, vec, meta)
+}
+
+// nsOfID recovers the namespace from a value id of the form "{ns}#{hash}". The
+// hash is a hex digest with no '#', so the last '#' is the separator even if the
+// namespace itself contains one.
+func nsOfID(id string) string {
+	if i := strings.LastIndexByte(id, '#'); i >= 0 {
+		return id[:i]
+	}
+	return id
 }
 
 func valueKey(id string) string { return "sem:" + id }

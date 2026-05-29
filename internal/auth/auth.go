@@ -45,6 +45,9 @@ type Identity struct {
 	Tenant string
 	// UpstreamKey is the provider API key to send upstream.
 	UpstreamKey string
+	// QuotaPerMin is the tenant's per-minute request budget; 0 means unlimited.
+	// Passthrough leaves it 0; proxy-keys mode populates it from the key's Record.
+	QuotaPerMin int
 }
 
 // Resolver turns a raw HTTP Authorization header value into an Identity.

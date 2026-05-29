@@ -79,6 +79,15 @@ learning:
 
 auth:
   mode: passthrough # or proxy_keys
+  # In proxy_keys mode, seed minted keys here. Each maps a client-presented proxy
+  # key to a tenant, the real upstream provider credential the proxy substitutes
+  # before forwarding, and an optional per-minute request quota (0 = unlimited).
+  # The dashboard can mint/revoke keys at runtime on top of these.
+  # keys:
+  #   - key: pxk-acme-prod
+  #     tenant: acme
+  #     upstream_key: sk-REAL-openai-key
+  #     quota_per_min: 600
 
 tenancy:
   namespace_cache: true

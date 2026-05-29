@@ -1,0 +1,285 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// This file implements the opt-in distributed tier (PLAN.md §8): a shared Redis
+// L2 plus a pub/sub bus that keeps each instance's in-process state coherent.
+// Two coordination channels are used:
+//
+//   - agentcache.invalidate — a deleted cache key, so every instance can drop its
+//     stale L1 copy (the shared L2 entry is already gone).
+//   - agentcache.vec        — a newly stored vector id, so every instance can
+//     hydrate it into the right in-process namespace index.
+//
+// The single-binary default never constructs any of these; it stays on
+// bbolt + in-process indexes with no Redis dependency.
+
+// Channel names for the coordination bus.
+const (
+	invalidateChannel = "agentcache.invalidate"
+	vecChannel        = "agentcache.vec"
+)
+
+// Bus is a minimal publish/subscribe abstraction over a message broker. It is
+// implemented by RedisBus and is the only broker surface the rest of the system
+// depends on, so an in-memory fake can stand in for tests that do not need a
+// real Redis.
+type Bus interface {
+	// Publish sends message on channel. It is best-effort from the caller's
+	// perspective: a publish failure must not fail the originating cache write.
+	Publish(ctx context.Context, channel, message string) error
+	// Subscribe registers handler for every message on channel and returns once
+	// the subscription is established. handler runs on a dedicated goroutine, one
+	// message at a time. The subscription lives until ctx is cancelled or Close is
+	// called.
+	Subscribe(ctx context.Context, channel string, handler func(message string)) error
+	// Close tears down all subscriptions created through this bus.
+	Close() error
+}
+
+// RedisBus is a Bus backed by Redis pub/sub (go-redis v9).
+type RedisBus struct {
+	c    *redis.Client
+	mu   sync.Mutex
+	subs []*redis.PubSub
+}
+
+// NewRedisBus builds a bus over the given client. The client is shared with the
+// KV and vector replicator so a distributed instance keeps a single Redis
+// connection pool.
+func NewRedisBus(c *redis.Client) *RedisBus { return &RedisBus{c: c} }
+
+// Publish sends message on channel.
+func (b *RedisBus) Publish(ctx context.Context, channel, message string) error {
+	if err := b.c.Publish(ctx, channel, message).Err(); err != nil {
+		return fmt.Errorf("store: bus publish %q: %w", channel, err)
+	}
+	return nil
+}
+
+// Subscribe establishes the subscription synchronously (so the caller knows it
+// is live before returning) and then pumps messages to handler on a goroutine.
+func (b *RedisBus) Subscribe(ctx context.Context, channel string, handler func(string)) error {
+	ps := b.c.Subscribe(ctx, channel)
+	// Receive the subscription confirmation so a subsequent Publish from any
+	// instance is guaranteed to be delivered (no lost-wakeup race in tests).
+	if _, err := ps.Receive(ctx); err != nil {
+		_ = ps.Close()
+		return fmt.Errorf("store: bus subscribe %q: %w", channel, err)
+	}
+	b.mu.Lock()
+	b.subs = append(b.subs, ps)
+	b.mu.Unlock()
+
+	ch := ps.Channel()
+	go func() {
+		for msg := range ch {
+			handler(msg.Payload)
+		}
+	}()
+	// Tear the subscription down when the caller's context is cancelled.
+	go func() {
+		<-ctx.Done()
+		_ = ps.Close()
+	}()
+	return nil
+}
+
+// Close tears down every subscription opened through this bus.
+func (b *RedisBus) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var firstErr error
+	for _, ps := range b.subs {
+		if err := ps.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	b.subs = nil
+	return firstErr
+}
+
+// Distributed is a two-tier KV (in-process L1 over a shared Redis L2) that keeps
+// each instance's L1 coherent: when any instance deletes a key it broadcasts the
+// deletion so the others evict their stale L1 copy. Reads check L1 then L2;
+// writes populate both. Because a cache key is a pure function of the canonical
+// request, two instances writing the same key write identical bytes, so only
+// deletions (eviction/invalidation) need to propagate — Sets do not.
+type Distributed struct {
+	tiered *Tiered
+	l1     KV
+	bus    Bus
+}
+
+var _ KV = (*Distributed)(nil)
+
+// NewDistributed composes a local L1 over a shared (Redis) L2 with a coordination
+// bus. Call Listen to begin consuming remote invalidations.
+func NewDistributed(l1, sharedL2 KV, bus Bus) *Distributed {
+	return &Distributed{tiered: NewTiered(l1, sharedL2), l1: l1, bus: bus}
+}
+
+// Get returns the value from L1, falling back to the shared L2.
+func (d *Distributed) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	return d.tiered.Get(ctx, key)
+}
+
+// Set writes through to the shared L2 and the local L1.
+func (d *Distributed) Set(ctx context.Context, key string, val []byte, ttl time.Duration) error {
+	return d.tiered.Set(ctx, key, val, ttl)
+}
+
+// Del removes key from both tiers and broadcasts the deletion so every other
+// instance evicts its stale L1 copy. The shared L2 deletion is authoritative;
+// the broadcast only needs to reach the peers' L1.
+func (d *Distributed) Del(ctx context.Context, key string) error {
+	err := d.tiered.Del(ctx, key)
+	// Best-effort: a failed broadcast must not fail the deletion itself.
+	_ = d.bus.Publish(ctx, invalidateChannel, key)
+	return err
+}
+
+// Listen begins consuming remote invalidations: when a peer deletes a key, drop
+// it from this instance's L1 (the shared L2 copy is already gone). Receiving our
+// own broadcast is harmless — the L1 delete is idempotent.
+func (d *Distributed) Listen(ctx context.Context) error {
+	return d.bus.Subscribe(ctx, invalidateChannel, func(key string) {
+		_ = d.l1.Del(context.Background(), key)
+	})
+}
+
+// ---- distributed vector replication (semantic lane, PLAN.md §8) ----
+
+// vecBlob is the persisted form of one indexed vector.
+type vecBlob struct {
+	Vec  []float32         `json:"vec"`
+	Meta map[string]string `json:"meta,omitempty"`
+}
+
+func vecKey(id string) string   { return "vec:" + id }
+func vecNSKey(ns string) string { return "vecns:" + ns }
+
+// nsOfID recovers the namespace from a semantic vector id of the form
+// "{ns}#{hash}". The hash is a hex digest (no '#'), so the LAST '#' is always the
+// ns/hash separator even when the namespace itself contains '#'.
+func nsOfID(id string) string {
+	if i := strings.LastIndexByte(id, '#'); i >= 0 {
+		return id[:i]
+	}
+	return id
+}
+
+// RedisVectorReplicator shares the semantic lane's per-namespace vector index
+// across instances. On a local store it persists the vector to Redis (under a
+// per-namespace set) and broadcasts its id; peers hydrate a namespace's vectors
+// on demand (Hydrate) and apply individual pushed vectors (via Listen). Its
+// method set matches the semantic package's Distributor interface, wired in main.
+//
+// Replication is best-effort: a Redis or bus failure degrades a distributed
+// instance to local-only behaviour for that entry rather than failing the cache
+// write. The response bodies themselves live in the shared L2, so a hydrated
+// vector always resolves to a retrievable response.
+type RedisVectorReplicator struct {
+	c   *redis.Client
+	bus Bus
+}
+
+// replicationBudget bounds each Redis operation on the replication/hydration
+// path so a slow or partitioned Redis degrades to local-only behaviour within a
+// short, predictable window rather than stalling for the client's full timeout.
+const replicationBudget = 2 * time.Second
+
+// NewRedisVectorReplicator builds a replicator over a shared client and bus.
+func NewRedisVectorReplicator(c *redis.Client, bus Bus) *RedisVectorReplicator {
+	return &RedisVectorReplicator{c: c, bus: bus}
+}
+
+// Replicate persists a locally-stored vector and broadcasts its id to peers. It
+// runs ASYNCHRONOUSLY on its own bounded context so it never adds latency to (or
+// blocks) the request path; a backend error simply means peers fall back to
+// hydrating on demand. The vector and its namespace-set membership are given the
+// same TTL as the response body (ttl) so they expire together and do not leak —
+// ttl<=0 stores them without expiry, matching the body.
+func (r *RedisVectorReplicator) Replicate(id string, vec []float32, meta map[string]string, ttl time.Duration) {
+	blob, err := json.Marshal(vecBlob{Vec: vec, Meta: meta})
+	if err != nil {
+		return
+	}
+	ns := nsOfID(id)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), replicationBudget)
+		defer cancel()
+		pipe := r.c.Pipeline()
+		pipe.Set(ctx, vecKey(id), blob, ttl)
+		pipe.SAdd(ctx, vecNSKey(ns), id)
+		if ttl > 0 {
+			// Bound the membership set's lifetime to the freshest entry written to
+			// it; each new write refreshes it, and stale members are pruned on
+			// Hydrate. Without this the set would grow unbounded as bodies expire.
+			pipe.Expire(ctx, vecNSKey(ns), ttl)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return
+		}
+		_ = r.bus.Publish(ctx, vecChannel, id)
+	}()
+}
+
+// Hydrate loads every persisted vector for ns and feeds it to add. It is bounded
+// by ctx (further capped by replicationBudget) and returns an error if the
+// namespace could not be loaded, so the caller can retry rather than treat a
+// transient failure as "namespace is empty". A set member whose vector body has
+// expired is pruned from the set (best-effort) and skipped — not treated as an
+// error — so expired entries self-heal out of the shared state.
+func (r *RedisVectorReplicator) Hydrate(ctx context.Context, ns string, add func(id string, vec []float32, meta map[string]string)) error {
+	ctx, cancel := context.WithTimeout(ctx, replicationBudget)
+	defer cancel()
+	ids, err := r.c.SMembers(ctx, vecNSKey(ns)).Result()
+	if err != nil {
+		return fmt.Errorf("store: hydrate smembers %q: %w", ns, err)
+	}
+	for _, id := range ids {
+		b, gerr := r.c.Get(ctx, vecKey(id)).Bytes()
+		if errors.Is(gerr, redis.Nil) {
+			// The vector's body expired: drop the dangling set member and move on.
+			_ = r.c.SRem(ctx, vecNSKey(ns), id).Err()
+			continue
+		}
+		if gerr != nil {
+			return fmt.Errorf("store: hydrate get %q: %w", id, gerr)
+		}
+		var vb vecBlob
+		if json.Unmarshal(b, &vb) != nil {
+			continue
+		}
+		add(id, vb.Vec, vb.Meta)
+	}
+	return nil
+}
+
+// Listen consumes pushed vector ids and applies each to inject (typically the
+// semantic lane's Inject method), keeping already-hydrated namespaces fresh as
+// peers store new vectors.
+func (r *RedisVectorReplicator) Listen(ctx context.Context, inject func(id string, vec []float32, meta map[string]string)) error {
+	return r.bus.Subscribe(ctx, vecChannel, func(id string) {
+		b, err := r.c.Get(context.Background(), vecKey(id)).Bytes()
+		if err != nil {
+			return
+		}
+		var vb vecBlob
+		if json.Unmarshal(b, &vb) != nil {
+			return
+		}
+		inject(id, vb.Vec, vb.Meta)
+	})
+}

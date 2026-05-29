@@ -172,6 +172,19 @@ func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(),
 
 type Auth struct {
 	Mode string `yaml:"mode"` // proxy_keys | passthrough
+	// Keys seeds the proxy-key store at boot (proxy_keys mode). Each entry maps a
+	// minted proxy key to a tenant, the real upstream provider credential to
+	// forward, and an optional per-minute request quota. The dashboard can mint or
+	// revoke keys at runtime on top of these.
+	Keys []KeyEntry `yaml:"keys,omitempty"`
+}
+
+// KeyEntry is a seeded proxy-key record (see Auth.Keys).
+type KeyEntry struct {
+	Key         string `yaml:"key"`
+	Tenant      string `yaml:"tenant"`
+	UpstreamKey string `yaml:"upstream_key"`
+	QuotaPerMin int    `yaml:"quota_per_min,omitempty"`
 }
 
 type Tenancy struct {

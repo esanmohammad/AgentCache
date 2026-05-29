@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"agentcache/internal/auth"
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/semantic"
@@ -39,18 +41,43 @@ func main() {
 
 	metrics := obs.NewMetrics()
 
-	// Storage: L1 ristretto over L2 bbolt.
+	// Long-lived context for distributed pub/sub subscriptions (process lifetime).
+	ctx := context.Background()
+
+	// Storage: L1 ristretto over an L2 that is either local bbolt (single-binary
+	// default) or a shared Redis (opt-in distributed mode, PLAN.md §8). In
+	// distributed mode a coordination bus keeps each instance's L1 coherent and
+	// hydrates the semantic vector index across instances.
 	l1, err := store.NewRistretto(1 << 28) // ~256MB cost budget
 	if err != nil {
 		log.Error("init L1", "err", err)
 		os.Exit(1)
 	}
-	l2, err := store.OpenBbolt(cfg.Storage.L2.Path)
-	if err != nil {
-		log.Error("init L2", "err", err)
-		os.Exit(1)
+	var kv store.KV
+	var rkv *store.Redis
+	var bus store.Bus
+	if cfg.Storage.Redis.Distributed && cfg.Storage.Redis.Addr != "" {
+		rkv, err = store.NewRedis(cfg.Storage.Redis.Addr)
+		if err != nil {
+			log.Error("init redis L2", "err", err)
+			os.Exit(1)
+		}
+		bus = store.NewRedisBus(rkv.Client())
+		dist := store.NewDistributed(l1, rkv, bus)
+		if lerr := dist.Listen(ctx); lerr != nil {
+			log.Error("listen invalidations", "err", lerr)
+			os.Exit(1)
+		}
+		kv = dist
+		log.Info("distributed mode", "redis", cfg.Storage.Redis.Addr)
+	} else {
+		l2, oerr := store.OpenBbolt(cfg.Storage.L2.Path)
+		if oerr != nil {
+			log.Error("init L2", "err", oerr)
+			os.Exit(1)
+		}
+		kv = store.NewTiered(l1, l2)
 	}
-	kv := store.NewTiered(l1, l2)
 
 	// Cache paths: exact tool lane (M2) + confidence-gated semantic lane (M4).
 	// The semantic embedder is swappable; M4 ships the dependency-free
@@ -116,7 +143,36 @@ func main() {
 		}
 	}
 
+	// Distributed mode (PLAN.md §8): replicate the semantic vector index across
+	// instances via the shared Redis + bus. Each instance hydrates a namespace on
+	// first lookup and applies peers' subsequent writes through Inject.
+	if rkv != nil && bus != nil {
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			repl := store.NewRedisVectorReplicator(rkv.Client(), bus)
+			sp.SetDistributor(repl)
+			if lerr := repl.Listen(ctx, sp.Inject); lerr != nil {
+				log.Warn("listen vector updates", "err", lerr)
+			}
+		}
+	}
+
 	h := proxy.New(reg, cls, paths, group, metrics, log, eng)
+
+	// Auth & tenancy (PLAN.md §12). Passthrough is the single-tenant default
+	// (tenant derived from the client's own provider key, forwarded verbatim). In
+	// proxy_keys mode the proxy resolves a minted key to a tenant + the real
+	// upstream credential (substituted before forwarding) and enforces a per-tenant
+	// request quota.
+	if cfg.Auth.Mode == "proxy_keys" {
+		ks := auth.NewKeyStore(kv)
+		for _, k := range cfg.Auth.Keys {
+			if perr := ks.Put(ctx, k.Key, auth.Record{Tenant: k.Tenant, UpstreamKey: k.UpstreamKey, QuotaPerMin: k.QuotaPerMin}); perr != nil {
+				log.Warn("seed proxy key", "tenant", k.Tenant, "err", perr)
+			}
+		}
+		h.SetAuth(auth.NewProxyKeyAuth(ks), auth.NewQuotaLimiter(time.Minute))
+		log.Info("proxy-key auth enabled", "seeded_keys", len(cfg.Auth.Keys))
+	}
 
 	// Pattern 6 (off by default): per-route opt-in failure caching + circuit
 	// breaker. Enabled when patterns.failure_cache.mode != off.
@@ -144,7 +200,7 @@ func main() {
 		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
 		"drift_bar", cfg.Learning.DriftBar,
 		"live_sample_rate", cfg.Learning.LiveSampleRate,
-		slog.String("version", "m8"),
+		slog.String("version", "m9"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)

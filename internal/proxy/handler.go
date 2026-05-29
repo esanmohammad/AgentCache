@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -37,7 +38,20 @@ type Handler struct {
 	shadow  *shadow.Engine         // learning & safety layer; nil disables shadow processing
 	failure *shadow.FailureCache   // Pattern 6 negative cache; nil = off (default)
 	breaker *shadow.CircuitBreaker // Pattern 6 circuit breaker; nil = off
+	auth    auth.Authenticator     // identity/tenant resolution; defaults to passthrough
+	quota   *auth.QuotaLimiter     // per-tenant request budget; nil = unlimited
 	client  *http.Client
+}
+
+// SetAuth installs a non-default Authenticator and an optional per-tenant quota
+// limiter (M9, PLAN.md §12). When unset the handler uses passthrough auth (tenant
+// derived from the client's provider key, forwarded verbatim) with no quota,
+// preserving the single-tenant default. A nil limiter disables quota enforcement.
+func (h *Handler) SetAuth(a auth.Authenticator, q *auth.QuotaLimiter) {
+	if a != nil {
+		h.auth = a
+	}
+	h.quota = q
 }
 
 // EnableFailureCache turns on Pattern 6 (failure caching + circuit breaker). It
@@ -59,6 +73,7 @@ func New(reg *provider.Registry, cls *classifier.Classifier,
 		metrics: metrics,
 		log:     log,
 		shadow:  eng,
+		auth:    auth.PassthroughAuth{},
 		client:  &http.Client{Timeout: 5 * time.Minute},
 	}
 }
@@ -83,6 +98,10 @@ type upstreamReq struct {
 	rawQuery string
 	header   http.Header // cloned, owned by this value
 	body     []byte
+	// upstreamKey, when non-empty, is the real provider credential to substitute
+	// into the forwarded request (proxy-keys mode). Empty means forward the
+	// client's credential verbatim (passthrough).
+	upstreamKey string
 }
 
 func snapshotReq(r *http.Request, body []byte) upstreamReq {
@@ -120,10 +139,32 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		_ = r.Body.Close()
 		ur := snapshotReq(r, body)
 
-		tenant := auth.TenantFromKey(auth.CredentialFromRequest(r))
-		if tenant == "" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		// Resolve identity (tenant + upstream credential + quota). Passthrough
+		// derives the tenant from the client's own provider key; proxy-keys mode
+		// resolves a minted key to a tenant and the real upstream key.
+		id, aerr := h.auth.Authenticate(r)
+		if aerr != nil {
+			status := http.StatusUnauthorized
+			if !errors.Is(aerr, auth.ErrNoCredentials) && !errors.Is(aerr, auth.ErrUnknownKey) {
+				status = http.StatusBadGateway // key-store backend failure, not a bad credential
+			}
+			http.Error(w, "unauthorized", status)
+			h.observe(start, "auth", provLabel, "unauthorized")
 			return
+		}
+		tenant := id.Tenant
+		// Per-tenant quota (proxy-keys mode may set a budget; passthrough leaves it
+		// 0 = unlimited). Enforced before any upstream work so a throttled tenant
+		// costs nothing.
+		if h.quota != nil && !h.quota.Allow(tenant, id.QuotaPerMin) {
+			http.Error(w, "quota exceeded", http.StatusTooManyRequests)
+			h.observe(start, "quota", provLabel, "quota_exceeded")
+			return
+		}
+		// Rewrite the forwarded credential only when it differs from what the client
+		// sent (proxy-keys mode); passthrough forwards the client's own key verbatim.
+		if id.UpstreamKey != "" && id.UpstreamKey != auth.CredentialFromRequest(r) {
+			ur.upstreamKey = id.UpstreamKey
 		}
 
 		req, err := ad.ParseRequest(body)
@@ -447,25 +488,39 @@ func (h *Handler) doUpstream(ctx context.Context, ad provider.Adapter, ur upstre
 }
 
 func (h *Handler) buildUpstream(ctx context.Context, ad provider.Adapter, ur upstreamReq) (*http.Request, error) {
-	target := strings.TrimRight(ad.Upstream(), "/") + ur.path
-	if ur.rawQuery != "" {
-		target += "?" + ur.rawQuery
-	}
-	up, err := http.NewRequestWithContext(ctx, ur.method, target, strings.NewReader(string(ur.body)))
-	if err != nil {
-		return nil, err
-	}
-	// Forward the client's headers (and query) verbatim, minus hop-by-hop ones.
-	// In passthrough mode this carries each provider's own credential upstream
-	// unchanged (Authorization: Bearer / x-api-key / x-goog-api-key / ?key=).
+	// Clone the forwarded headers (minus hop-by-hop) into a fresh map so a
+	// credential rewrite never mutates the request snapshot (which a concurrent
+	// shadow/drift fetch may also read).
+	hdr := make(http.Header, len(ur.header))
 	for k, vs := range ur.header {
 		if isHopByHop(k) {
 			continue
 		}
 		for _, v := range vs {
-			up.Header.Add(k, v)
+			hdr.Add(k, v)
 		}
 	}
+
+	rawQuery := ur.rawQuery
+	// Proxy-keys mode: substitute the real upstream credential wherever the client
+	// placed it (header or ?key= query). Passthrough leaves upstreamKey empty and
+	// forwards the client's own credential verbatim.
+	if ur.upstreamKey != "" {
+		q, _ := url.ParseQuery(rawQuery)
+		if auth.InjectCredential(hdr, q, ur.upstreamKey) {
+			rawQuery = q.Encode()
+		}
+	}
+
+	target := strings.TrimRight(ad.Upstream(), "/") + ur.path
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	up, err := http.NewRequestWithContext(ctx, ur.method, target, strings.NewReader(string(ur.body)))
+	if err != nil {
+		return nil, err
+	}
+	up.Header = hdr
 	up.Host = ""
 	return up, nil
 }
