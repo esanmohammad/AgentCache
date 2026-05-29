@@ -43,6 +43,9 @@ func (a *OpenAIChatAdapter) Routes() []Route {
 // Upstream returns the configured upstream base URL.
 func (a *OpenAIChatAdapter) Upstream() string { return a.upstream }
 
+// ModelFromPath returns "" — openai-chat carries the model in the request body.
+func (a *OpenAIChatAdapter) ModelFromPath(string) string { return "" }
+
 // ---- wire types (request) ----
 
 type ocReqToolCallFunc struct {

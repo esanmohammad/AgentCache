@@ -15,7 +15,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"agentcache/internal/auth"
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/tool"
@@ -95,7 +94,7 @@ func testProxy(t *testing.T) (proxyURL string, upstreamCalls *int64) {
 	cls := classifier.New(modes)
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(reg, auth.NewPassthrough(), cls, paths, coalesce.New(), obs.NewMetrics(), log)
+	h := New(reg, cls, paths, coalesce.New(), obs.NewMetrics(), log)
 
 	r := chi.NewRouter()
 	h.Mount(r)

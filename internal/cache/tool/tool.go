@@ -53,12 +53,13 @@ func (p *Path) Name() cache.Name { return cache.PathTool }
 //
 //	{tenant}:tool:{provider}:{model}:{hash}
 //
-// where hash = keying.CanonicalHash(req). Tenant is first for isolation
-// (PLAN.md §8 key schema).
+// where hash = keying.RawHash(req) — the exact-tier key over the full request
+// body, so no unmodeled field can cause a false hit. Tenant is first for
+// isolation (PLAN.md §8 key schema).
 func (p *Path) key(req *provider.CanonicalRequest) (string, error) {
-	hash, err := keying.CanonicalHash(req)
+	hash, err := keying.RawHash(req)
 	if err != nil {
-		return "", fmt.Errorf("tool cache: canonical hash: %w", err)
+		return "", fmt.Errorf("tool cache: raw hash: %w", err)
 	}
 	return fmt.Sprintf("%s:%s:%s:%s:%s",
 		req.Tenant, cache.PathTool, req.Provider, req.Model, hash), nil

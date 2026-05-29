@@ -14,6 +14,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -116,7 +118,60 @@ func extractKey(authorizationHeader string) string {
 // deriveTenant returns tenantPrefix + the first tenantHexLen hex characters of
 // SHA-256(key). The caller must ensure key is non-empty.
 func deriveTenant(key string) string {
+	return TenantFromKey(key)
+}
+
+// TenantFromKey derives a stable, opaque tenant identifier from an upstream
+// credential: tenantPrefix + the first tenantHexLen hex chars of SHA-256(key).
+// The same key always maps to the same tenant. It returns "" for an empty key.
+func TenantFromKey(key string) string {
+	if key == "" {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(key))
-	full := hex.EncodeToString(sum[:])
-	return tenantPrefix + full[:tenantHexLen]
+	return tenantPrefix + hex.EncodeToString(sum[:])[:tenantHexLen]
+}
+
+// CredentialFromRequest extracts the upstream provider credential from wherever
+// the provider places it, so passthrough works across all wire protocols:
+//
+//   - Authorization: Bearer <key>  (OpenAI chat + responses)
+//   - x-api-key: <key>             (Anthropic)
+//   - x-goog-api-key: <key> or ?key=<key>  (Gemini)
+//
+// It returns "" when no credential is present.
+func CredentialFromRequest(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); h != "" {
+		if k := stripBearer(h); k != "" {
+			return k
+		}
+	}
+	if k := strings.TrimSpace(r.Header.Get("x-api-key")); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(r.Header.Get("x-goog-api-key")); k != "" {
+		return k
+	}
+	if r.URL != nil {
+		return CredentialFromQuery(r.URL.Query())
+	}
+	return ""
+}
+
+// CredentialFromQuery returns the Gemini "key" query parameter, trimmed.
+func CredentialFromQuery(q url.Values) string {
+	return strings.TrimSpace(q.Get("key"))
+}
+
+// stripBearer removes a leading case-insensitive "Bearer " scheme; if no scheme
+// separator is present the trimmed value is returned as-is.
+func stripBearer(h string) string {
+	s := strings.TrimLeft(h, " \t\r\n")
+	const scheme = "bearer"
+	if len(s) > len(scheme) && strings.EqualFold(s[:len(scheme)], scheme) {
+		if c := s[len(scheme)]; c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return strings.TrimSpace(s[len(scheme):])
+		}
+	}
+	return strings.TrimSpace(s)
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
-	"agentcache/internal/auth"
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/tool"
@@ -61,12 +60,16 @@ func main() {
 	cls := classifier.New(modes)
 	group := coalesce.New()
 
-	// Provider registry.
+	// Provider registry: all four wire protocols. Every ADK agent is cached for
+	// free once its client base-URL points here (LiteLlm->openai-chat,
+	// native->gemini, Claude->anthropic). See PLAN.md §0.
 	reg := provider.NewRegistry()
 	reg.Register(provider.NewOpenAIChat(cfg.Providers["openai-chat"].Upstream))
+	reg.Register(provider.NewOpenAIResponses(cfg.Providers["openai-responses"].Upstream))
+	reg.Register(provider.NewAnthropic(cfg.Providers["anthropic"].Upstream))
+	reg.Register(provider.NewGemini(cfg.Providers["gemini"].Upstream))
 
-	authR := auth.NewPassthrough()
-	h := proxy.New(reg, authR, cls, paths, group, metrics, log)
+	h := proxy.New(reg, cls, paths, group, metrics, log)
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)

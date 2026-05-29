@@ -13,9 +13,31 @@ import (
 	"agentcache/internal/provider"
 )
 
+// RawHash returns the hex SHA-256 of the JCS-canonicalized raw request body.
+//
+// This is the EXACT-tier key (coalescing + tool path). Unlike CanonicalHash it
+// captures EVERY field of the request — including provider-specific knobs the
+// canonical model does not yet represent (e.g. Gemini responseSchema/toolConfig,
+// Responses nested config) — so two semantically distinct requests can never
+// collide into a false cache hit. JCS canonicalization still absorbs JSON
+// key-ordering and insignificant-whitespace differences. It falls back to
+// CanonicalHash when the raw body is absent (synthetic requests) or is not
+// JSON-canonicalizable.
+func RawHash(req *provider.CanonicalRequest) (string, error) {
+	if len(req.Raw) == 0 {
+		return CanonicalHash(req)
+	}
+	canon, err := jcs.Canonicalize(req.Raw)
+	if err != nil {
+		return CanonicalHash(req)
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // CanonicalHash returns the hex SHA-256 of the keying canonical form of req.
-// It is the key used for in-flight coalescing and as a building block for
-// exact-match paths.
+// It strips reasoning and JCS-canonicalizes tool inputs (the semantic-tier and
+// fallback key). For the exact tier prefer RawHash.
 func CanonicalHash(req *provider.CanonicalRequest) (string, error) {
 	form, err := canonicalForm(req)
 	if err != nil {

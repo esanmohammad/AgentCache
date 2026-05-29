@@ -23,10 +23,11 @@ import (
 	"agentcache/internal/provider"
 )
 
-// Handler serves provider routes through the cache.
+// Handler serves provider routes through the cache. The tenant is derived from
+// the inbound provider credential (passthrough auth), which is then forwarded
+// upstream verbatim.
 type Handler struct {
 	reg     *provider.Registry
-	auth    auth.Resolver
 	cls     *classifier.Classifier
 	paths   map[cache.Name]cache.Path
 	group   *coalesce.Group
@@ -36,11 +37,10 @@ type Handler struct {
 }
 
 // New builds a Handler.
-func New(reg *provider.Registry, a auth.Resolver, cls *classifier.Classifier,
+func New(reg *provider.Registry, cls *classifier.Classifier,
 	paths map[cache.Name]cache.Path, group *coalesce.Group, metrics *obs.Metrics, log *slog.Logger) *Handler {
 	return &Handler{
 		reg:     reg,
-		auth:    a,
 		cls:     cls,
 		paths:   paths,
 		group:   group,
@@ -84,8 +84,8 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		}
 		_ = r.Body.Close()
 
-		ident, err := h.auth.Resolve(r.Header.Get("Authorization"))
-		if err != nil {
+		tenant := auth.TenantFromKey(auth.CredentialFromRequest(r))
+		if tenant == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -93,15 +93,19 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		req, err := ad.ParseRequest(body)
 		if err != nil {
 			// Unparseable request: pure passthrough, no caching.
-			h.forwardAndCopy(w, r, ad, body, ident)
+			h.forwardAndCopy(w, r, ad, body)
 			h.observe(start, "parse", provLabel, "passthrough")
 			return
 		}
-		req.Tenant = ident.Tenant
+		req.Tenant = tenant
+		// Providers that encode the model in the URL (Gemini) fill it here.
+		if m := ad.ModelFromPath(r.URL.Path); m != "" {
+			req.Model = m
+		}
 
 		// Streaming is handled in M8; for now bypass the cache and proxy raw.
 		if req.Params.Stream {
-			h.forwardAndCopy(w, r, ad, body, ident)
+			h.forwardAndCopy(w, r, ad, body)
 			h.observe(start, "stream", provLabel, "passthrough")
 			return
 		}
@@ -112,7 +116,13 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		// Live hit?
 		if p != nil && dec.Mode == cache.ModeLive {
 			if resp, hit, lerr := p.Lookup(r.Context(), req); lerr == nil && hit {
-				if out, eerr := ad.EncodeResponse(resp); eerr == nil {
+				// Replay the original upstream bytes verbatim for a byte-perfect
+				// hit; only re-encode from the canonical form if Raw is absent.
+				out := resp.Raw
+				if len(out) == 0 {
+					out, _ = ad.EncodeResponse(resp)
+				}
+				if len(out) > 0 {
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-AgentCache", "hit")
 					_, _ = w.Write(out)
@@ -122,13 +132,13 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			}
 		}
 
-		// Miss: coalesce the upstream fetch on the canonical hash.
-		hash, herr := keying.CanonicalHash(req)
+		// Miss: coalesce the upstream fetch on the exact (raw-body) hash.
+		hash, herr := keying.RawHash(req)
 		if herr != nil {
 			hash = "nohash:" + provLabel
 		}
 		resp, _, derr := h.group.Do(hash, func() (*provider.CanonicalResponse, error) {
-			return h.fetch(r, ad, body, ident)
+			return h.fetch(r, ad, body)
 		})
 		if derr != nil {
 			var rp *rawPassthrough
@@ -159,8 +169,8 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 // fetch forwards to upstream and returns the parsed canonical response with its
 // original wire bytes in .Raw. Non-2xx or unparseable bodies are returned as a
 // *rawPassthrough error so they flow back to the client untouched.
-func (h *Handler) fetch(r *http.Request, ad provider.Adapter, body []byte, ident auth.Identity) (*provider.CanonicalResponse, error) {
-	status, raw, ctype, err := h.doUpstream(r.Context(), r, ad, body, ident)
+func (h *Handler) fetch(r *http.Request, ad provider.Adapter, body []byte) (*provider.CanonicalResponse, error) {
+	status, raw, ctype, err := h.doUpstream(r.Context(), r, ad, body)
 	if err != nil {
 		return nil, err
 	}
@@ -178,8 +188,8 @@ func (h *Handler) fetch(r *http.Request, ad provider.Adapter, body []byte, ident
 
 // forwardAndCopy proxies the request and copies the upstream response straight
 // to the client (used for streaming and unparseable requests).
-func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, ad provider.Adapter, body []byte, ident auth.Identity) {
-	up, err := h.buildUpstream(r.Context(), r, ad, body, ident)
+func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, ad provider.Adapter, body []byte) {
+	up, err := h.buildUpstream(r.Context(), r, ad, body)
 	if err != nil {
 		http.Error(w, "upstream build: "+err.Error(), http.StatusBadGateway)
 		return
@@ -214,8 +224,8 @@ func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, ad prov
 	}
 }
 
-func (h *Handler) doUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte, ident auth.Identity) (int, []byte, string, error) {
-	up, err := h.buildUpstream(ctx, r, ad, body, ident)
+func (h *Handler) doUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte) (int, []byte, string, error) {
+	up, err := h.buildUpstream(ctx, r, ad, body)
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -231,7 +241,7 @@ func (h *Handler) doUpstream(ctx context.Context, r *http.Request, ad provider.A
 	return resp.StatusCode, raw, resp.Header.Get("Content-Type"), nil
 }
 
-func (h *Handler) buildUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte, ident auth.Identity) (*http.Request, error) {
+func (h *Handler) buildUpstream(ctx context.Context, r *http.Request, ad provider.Adapter, body []byte) (*http.Request, error) {
 	target := strings.TrimRight(ad.Upstream(), "/") + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
@@ -240,6 +250,9 @@ func (h *Handler) buildUpstream(ctx context.Context, r *http.Request, ad provide
 	if err != nil {
 		return nil, err
 	}
+	// Forward the client's headers (and query) verbatim, minus hop-by-hop ones.
+	// In passthrough mode this carries each provider's own credential upstream
+	// unchanged (Authorization: Bearer / x-api-key / x-goog-api-key / ?key=).
 	for k, vs := range r.Header {
 		if isHopByHop(k) {
 			continue
@@ -248,7 +261,6 @@ func (h *Handler) buildUpstream(ctx context.Context, r *http.Request, ad provide
 			up.Header.Add(k, v)
 		}
 	}
-	up.Header.Set("Authorization", "Bearer "+ident.UpstreamKey)
 	up.Host = ""
 	return up, nil
 }

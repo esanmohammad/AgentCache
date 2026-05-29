@@ -31,6 +31,10 @@ type Adapter interface {
 	Name() Provider
 	Routes() []Route
 	Upstream() string
+	// ModelFromPath extracts the model from the request URL path for providers
+	// that encode it there (e.g. Gemini's /v1beta/models/{model}:action).
+	// Returns "" for providers that carry the model in the request body.
+	ModelFromPath(path string) string
 
 	ParseRequest(body []byte) (*CanonicalRequest, error)
 	ParseResponse(body []byte) (*CanonicalResponse, error)
