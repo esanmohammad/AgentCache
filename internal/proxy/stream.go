@@ -71,6 +71,7 @@ func (h *Handler) handleStream(
 				h.log.Warn("stream replay failed", "path", dec.Path, "err", err)
 			}
 			h.observe(start, string(dec.Path), provLabel, "hit")
+			h.account(req.Tenant, string(dec.Path), provLabel, "hit", resp)
 			return
 		}
 	}
@@ -91,12 +92,14 @@ func (h *Handler) handleStream(
 		if e, ok, _ := h.failure.Get(r.Context(), failKey); ok {
 			writeRaw(w, &rawPassthrough{status: e.Status, body: e.Body, ctype: e.CType})
 			h.observe(start, string(dec.Path), provLabel, "failure_cache")
+			h.account(req.Tenant, string(dec.Path), provLabel, "failure_cache", nil)
 			return
 		}
 	}
 	if h.breaker != nil && !h.breaker.Allow(breakerKey) {
 		http.Error(w, "upstream circuit open", http.StatusServiceUnavailable)
 		h.observe(start, string(dec.Path), provLabel, "circuit_open")
+		h.account(req.Tenant, string(dec.Path), provLabel, "circuit_open", nil)
 		return
 	}
 
@@ -116,6 +119,7 @@ func (h *Handler) handleStream(
 			http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
 		}
 		h.observe(start, string(dec.Path), provLabel, "error")
+		h.account(req.Tenant, string(dec.Path), provLabel, "error", nil)
 		return
 	}
 	defer up.Body.Close()
@@ -137,6 +141,7 @@ func (h *Handler) handleStream(
 		}
 		writeRaw(w, &rawPassthrough{status: up.StatusCode, body: raw, ctype: ctype})
 		h.observe(start, string(dec.Path), provLabel, "passthrough")
+		h.account(req.Tenant, string(dec.Path), provLabel, "passthrough", nil)
 		return
 	}
 	h.breakerSuccess(breakerKey)
@@ -187,6 +192,7 @@ func (h *Handler) handleStream(
 		}
 	}
 	h.observe(start, string(dec.Path), provLabel, "miss")
+	h.account(req.Tenant, string(dec.Path), provLabel, "miss", nil)
 }
 
 // replayStream writes resp to the client as a synthetic, provider-correct SSE

@@ -19,6 +19,8 @@ import (
 	"agentcache/internal/cache/tool"
 	"agentcache/internal/classifier"
 	"agentcache/internal/config"
+	"agentcache/internal/cost"
+	"agentcache/internal/dashboard"
 	"agentcache/internal/embed"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
@@ -183,6 +185,20 @@ func main() {
 		log.Info("failure cache enabled", "ttl", cfg.Patterns.FailureCache.TTL.D(), "jitter", cfg.Patterns.FailureCache.Jitter)
 	}
 
+	// Cost engine (PLAN.md §15): seeded with the §0a price table, optionally
+	// overlaid from a LiteLLM model_prices JSON. Powers tokens/usd-saved on hits.
+	costEngine := cost.NewEngine()
+	if cfg.Cost.PricesPath != "" {
+		if cerr := costEngine.LoadFile(cfg.Cost.PricesPath); cerr != nil {
+			log.Warn("load model prices (using seed table)", "path", cfg.Cost.PricesPath, "err", cerr)
+		} else {
+			log.Info("model prices loaded", "path", cfg.Cost.PricesPath)
+		}
+	}
+	// Dashboard stats collector (PLAN.md §13): in-memory hit-rate/$-saved aggregate.
+	stats := dashboard.NewStats(200)
+	h.SetObservers(stats, costEngine)
+
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -192,6 +208,35 @@ func main() {
 	r.Handle("/metrics", metrics.Handler())
 	h.Mount(r)
 
+	// Embedded control dashboard (PLAN.md §13): live per-route mode control + stats.
+	// Auth-gated by a shared token; when auth is on but no token is configured the
+	// dashboard is NOT mounted (fail closed — never expose the control plane open).
+	if cfg.Dashboard.Enabled {
+		base := cfg.Dashboard.Path
+		if base == "" {
+			base = "/_ac"
+		}
+		switch {
+		case cfg.Dashboard.Auth && cfg.Dashboard.Token == "":
+			log.Warn("dashboard auth enabled but no token set; dashboard NOT mounted", "path", base)
+		default:
+			authz := dashboard.OpenAuthorizer
+			if cfg.Dashboard.Auth {
+				authz = dashboard.TokenAuthorizer(cfg.Dashboard.Token)
+			}
+			ds := dashboard.NewServer(stats, modesReg, authz)
+			// chi.Mount does not rewrite the path for a plain http.Handler, so strip
+			// the base prefix ourselves before the dashboard's internal ServeMux. A
+			// bare base (no trailing slash) is redirected to base+"/" so the SPA
+			// always loads at a stable URL and its relative API calls resolve.
+			r.Get(base, func(w http.ResponseWriter, req *http.Request) {
+				http.Redirect(w, req, base+"/", http.StatusMovedPermanently)
+			})
+			r.Handle(base+"/*", http.StripPrefix(base, ds.Handler()))
+			log.Info("dashboard mounted", "path", base, "auth", cfg.Dashboard.Auth)
+		}
+	}
+
 	log.Info("agentcache listening",
 		"addr", cfg.Server.Addr,
 		"l2", cfg.Storage.L2.Path,
@@ -200,7 +245,7 @@ func main() {
 		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
 		"drift_bar", cfg.Learning.DriftBar,
 		"live_sample_rate", cfg.Learning.LiveSampleRate,
-		slog.String("version", "m9"),
+		slog.String("version", "m10"),
 	)
 	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
 		log.Error("server stopped", "err", err)

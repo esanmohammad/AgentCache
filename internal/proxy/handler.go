@@ -20,6 +20,8 @@ import (
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/keying"
 	"agentcache/internal/classifier"
+	"agentcache/internal/cost"
+	"agentcache/internal/dashboard"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/shadow"
@@ -40,7 +42,40 @@ type Handler struct {
 	breaker *shadow.CircuitBreaker // Pattern 6 circuit breaker; nil = off
 	auth    auth.Authenticator     // identity/tenant resolution; defaults to passthrough
 	quota   *auth.QuotaLimiter     // per-tenant request budget; nil = unlimited
+	stats   *dashboard.Stats       // dashboard aggregator; nil = no dashboard stats
+	cost    *cost.Engine           // cost engine for $-saved; nil = no $ estimate
 	client  *http.Client
+}
+
+// SetObservers wires the dashboard stats collector and cost engine (M10). Both
+// are optional: with neither set, the handler records nothing beyond the base
+// Prometheus counters. The cost engine is what populates tokens_saved/usd_saved
+// (Prometheus and dashboard) on cache hits.
+func (h *Handler) SetObservers(stats *dashboard.Stats, costEngine *cost.Engine) {
+	h.stats = stats
+	h.cost = costEngine
+}
+
+// account records a request outcome to the dashboard stats and, on a hit, the
+// tokens/$ saved (Prometheus + stats). It is the single place cache-hit value is
+// tallied. resp is the served response on a hit (nil otherwise).
+func (h *Handler) account(tenant, path, prov, decision string, resp *provider.CanonicalResponse) {
+	var tokensSaved int
+	var usdSaved float64
+	if decision == "hit" && resp != nil {
+		tokensSaved = cost.SavedTokens(resp.Usage)
+		if h.cost != nil {
+			usdSaved = h.cost.SavedUSD(resp.Model, resp.Usage)
+		}
+		h.metrics.TokensSaved.Add(float64(tokensSaved))
+		h.metrics.USDSaved.Add(usdSaved)
+	}
+	if h.stats != nil {
+		h.stats.Record(dashboard.Event{
+			Path: path, Provider: prov, Tenant: tenant, Decision: decision,
+			TokensSaved: tokensSaved, USDSaved: usdSaved, UnixNano: time.Now().UnixNano(),
+		})
+	}
 }
 
 // SetAuth installs a non-default Authenticator and an optional per-tenant quota
@@ -159,6 +194,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		if h.quota != nil && !h.quota.Allow(tenant, id.QuotaPerMin) {
 			http.Error(w, "quota exceeded", http.StatusTooManyRequests)
 			h.observe(start, "quota", provLabel, "quota_exceeded")
+			h.account(tenant, "quota", provLabel, "quota_exceeded", nil)
 			return
 		}
 		// Rewrite the forwarded credential only when it differs from what the client
@@ -213,6 +249,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			// Pass it straight through, uncached, streaming the upstream bytes verbatim.
 			h.forwardAndCopy(w, r.Context(), ad, ur)
 			h.observe(start, string(dec.Path), provLabel, "passthrough")
+			h.account(tenant, string(dec.Path), provLabel, "passthrough", nil)
 			return
 		}
 
@@ -230,6 +267,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 					w.Header().Set("X-AgentCache", "hit")
 					_, _ = w.Write(out)
 					h.observe(start, string(dec.Path), provLabel, "hit")
+					h.account(tenant, string(dec.Path), provLabel, "hit", resp)
 					// Permanent shadow sample: re-check a fraction of live hits on
 					// approximate routes against upstream to detect drift (PLAN.md
 					// §10). Exact lanes (not cache.Scored) are correct by
@@ -272,12 +310,14 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			if e, ok, _ := h.failure.Get(r.Context(), failKey); ok {
 				writeRaw(w, &rawPassthrough{status: e.Status, body: e.Body, ctype: e.CType})
 				h.observe(start, string(dec.Path), provLabel, "failure_cache")
+				h.account(tenant, string(dec.Path), provLabel, "failure_cache", nil)
 				return
 			}
 		}
 		if h.breaker != nil && !h.breaker.Allow(breakerKey) {
 			http.Error(w, "upstream circuit open", http.StatusServiceUnavailable)
 			h.observe(start, string(dec.Path), provLabel, "circuit_open")
+			h.account(tenant, string(dec.Path), provLabel, "circuit_open", nil)
 			return
 		}
 
@@ -325,6 +365,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			if errors.As(derr, &rp) {
 				writeRaw(w, rp)
 				h.observe(start, string(dec.Path), provLabel, "passthrough")
+				h.account(tenant, string(dec.Path), provLabel, "passthrough", nil)
 				return
 			}
 			// Transport error. When Pattern 6 is on it was negative-cached above; we
@@ -332,10 +373,12 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			if h.failure != nil {
 				writeRaw(w, &rawPassthrough{status: http.StatusBadGateway, body: []byte(`{"error":"upstream unreachable"}`), ctype: "application/json"})
 				h.observe(start, string(dec.Path), provLabel, "passthrough")
+				h.account(tenant, string(dec.Path), provLabel, "passthrough", nil)
 				return
 			}
 			http.Error(w, "upstream error: "+derr.Error(), http.StatusBadGateway)
 			h.observe(start, string(dec.Path), provLabel, "error")
+			h.account(tenant, string(dec.Path), provLabel, "error", nil)
 			return
 		}
 		upstreamLatency := time.Since(fetchStart)
@@ -365,6 +408,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		w.Header().Set("X-AgentCache", "miss")
 		_, _ = w.Write(resp.Raw)
 		h.observe(start, string(dec.Path), provLabel, "miss")
+		h.account(tenant, string(dec.Path), provLabel, "miss", nil)
 	}
 }
 

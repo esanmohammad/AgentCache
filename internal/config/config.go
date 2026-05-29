@@ -195,6 +195,11 @@ type Dashboard struct {
 	Enabled bool   `yaml:"enabled"`
 	Path    string `yaml:"path"`
 	Auth    bool   `yaml:"auth"`
+	// Token is the shared secret required to reach the dashboard when Auth is true
+	// (presented as `Authorization: Bearer <token>`, `X-Dashboard-Token`, or
+	// `?token=`). When Auth is true and Token is empty the dashboard is NOT mounted
+	// (fail closed — never expose the control plane unauthenticated).
+	Token string `yaml:"token,omitempty"`
 }
 
 // Default returns a runnable single-binary configuration (PLAN.md §16 defaults).

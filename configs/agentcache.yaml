@@ -96,3 +96,7 @@ dashboard:
   enabled: true
   path: /_ac
   auth: true
+  # Shared secret required when auth is true (sent as Authorization: Bearer <token>,
+  # X-Dashboard-Token, or ?token=). If auth is true and token is empty the
+  # dashboard is NOT mounted (fail closed). Open the SPA at /_ac/?token=<token>.
+  token: ""

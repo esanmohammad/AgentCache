@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentCache</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 -apple-system, system-ui, sans-serif; margin: 0; padding: 24px; max-width: 1000px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #888; margin-bottom: 20px; }
+  .cards { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+  .card { border: 1px solid #8884; border-radius: 8px; padding: 12px 16px; min-width: 120px; }
+  .card .n { font-size: 22px; font-weight: 600; }
+  .card .l { color: #888; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 24px; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #8883; }
+  th { color: #888; font-weight: 600; font-size: 12px; }
+  select, button { font: inherit; padding: 3px 6px; }
+  .err { color: #c0392b; }
+  .pill { display:inline-block; padding:1px 7px; border-radius: 10px; font-size:12px; }
+  .live { background:#27ae6033; } .shadow { background:#f39c1233; } .off { background:#8882; }
+  code { background:#8881; padding:1px 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+  <h1>AgentCache</h1>
+  <div class="sub">cache control plane · <span id="err" class="err"></span></div>
+
+  <div class="cards">
+    <div class="card"><div class="n" id="hitrate">–</div><div class="l">hit rate</div></div>
+    <div class="card"><div class="n" id="hits">–</div><div class="l">hits</div></div>
+    <div class="card"><div class="n" id="misses">–</div><div class="l">misses</div></div>
+    <div class="card"><div class="n" id="tokens">–</div><div class="l">tokens saved</div></div>
+    <div class="card"><div class="n" id="usd">–</div><div class="l">usd saved</div></div>
+  </div>
+
+  <h3>Route modes (live control)</h3>
+  <table id="modes"><thead><tr><th>Path</th><th>Default</th><th>Set</th></tr></thead><tbody></tbody></table>
+
+  <h3>Per-route stats</h3>
+  <table id="routes"><thead><tr><th>Path</th><th>Provider</th><th>Tenant</th><th>Hits</th><th>Misses</th><th>Hit rate</th></tr></thead><tbody></tbody></table>
+
+  <h3>Recent activity</h3>
+  <table id="recent"><thead><tr><th>Path</th><th>Provider</th><th>Tenant</th><th>Decision</th><th>USD saved</th></tr></thead><tbody></tbody></table>
+
+<script>
+// Bootstrap the token from ?token= once, then strip it from the visible URL
+// (keeps the control-plane secret out of browser history and the Referer header)
+// and remember it for the session. Subsequent API calls send it as a header.
+(function () {
+  const u = new URL(location.href);
+  const t = u.searchParams.get("token");
+  if (t) {
+    sessionStorage.setItem("ac_token", t);
+    u.searchParams.delete("token");
+    history.replaceState(null, "", u.pathname + (u.search || "") + (u.hash || ""));
+  }
+})();
+const token = sessionStorage.getItem("ac_token") || "";
+const headers = token ? { "Authorization": "Bearer " + token } : {};
+// API base = this page's path minus any trailing slash, so fetches resolve under
+// the dashboard mount whether or not the URL had a trailing slash.
+const apiBase = location.pathname.replace(/\/+$/, "");
+const PATHS = ["coalesce", "tool", "prefix", "semantic"];
+const MODES = ["off", "shadow", "live"];
+
+function setErr(m) { document.getElementById("err").textContent = m || ""; }
+function pill(m) { return '<span class="pill ' + m + '">' + m + '</span>'; }
+
+async function api(path, opts) {
+  const r = await fetch(apiBase + "/" + path, Object.assign({ headers }, opts || {}));
+  if (!r.ok) throw new Error(path + " → " + r.status);
+  return r.json();
+}
+
+async function refresh() {
+  try {
+    const [s, m] = await Promise.all([api("api/stats"), api("api/modes")]);
+    setErr("");
+    document.getElementById("hitrate").textContent = (s.hit_rate * 100).toFixed(1) + "%";
+    document.getElementById("hits").textContent = s.total_hits;
+    document.getElementById("misses").textContent = s.total_misses;
+    document.getElementById("tokens").textContent = s.tokens_saved.toLocaleString();
+    document.getElementById("usd").textContent = "$" + s.usd_saved.toFixed(4);
+
+    const mb = document.querySelector("#modes tbody"); mb.innerHTML = "";
+    for (const p of PATHS) {
+      const cur = (m.defaults && m.defaults[p]) || "off";
+      const opts = MODES.map(x => '<option' + (x === cur ? ' selected' : '') + '>' + x + '</option>').join("");
+      mb.insertAdjacentHTML("beforeend",
+        '<tr><td><code>' + p + '</code></td><td>' + pill(cur) +
+        '</td><td><select data-path="' + p + '">' + opts + '</select></td></tr>');
+    }
+    mb.querySelectorAll("select").forEach(sel => sel.onchange = () => setMode(sel.dataset.path, sel.value));
+
+    const rb = document.querySelector("#routes tbody"); rb.innerHTML = "";
+    (s.routes || []).sort((a,b)=>b.hits-a.hits).forEach(r => rb.insertAdjacentHTML("beforeend",
+      '<tr><td><code>'+r.path+'</code></td><td>'+r.provider+'</td><td>'+r.tenant+'</td><td>'+r.hits+'</td><td>'+r.misses+'</td><td>'+(r.hit_rate*100).toFixed(0)+'%</td></tr>'));
+
+    const eb = document.querySelector("#recent tbody"); eb.innerHTML = "";
+    (s.recent || []).slice(0, 25).forEach(e => eb.insertAdjacentHTML("beforeend",
+      '<tr><td><code>'+e.path+'</code></td><td>'+e.provider+'</td><td>'+e.tenant+'</td><td>'+pill(e.decision)+'</td><td>'+(e.usd_saved?("$"+e.usd_saved.toFixed(4)):"")+'</td></tr>'));
+  } catch (e) { setErr(String(e.message || e)); }
+}
+
+async function setMode(path, mode) {
+  try {
+    await api("api/modes", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers),
+      body: JSON.stringify({ path, mode }) });
+    refresh();
+  } catch (e) { setErr(String(e.message || e)); }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
