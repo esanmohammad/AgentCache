@@ -1,0 +1,144 @@
+# CLAUDE.md
+
+Guidance for working in the AgentCache repository. Read this before making changes.
+
+AgentCache is a single static Go binary that caches LLM **agent workloads** by
+proxying provider **wire protocols** (not frameworks). See
+[ARCHITECTURE.md](./ARCHITECTURE.md) for the map, [CODE_FLOW.md](./CODE_FLOW.md)
+for the request walk-through, and [PLAN.md](./PLAN.md) for the full design + the
+M0–M10 milestone record.
+
+---
+
+## Commands
+
+```bash
+go build ./...                  # build everything
+go test ./...                   # run all tests
+go test -race -count=1 ./...    # the gate: must be green before every commit
+go vet ./...                    # must be clean
+gofmt -l internal/ cmd/         # must print nothing (run `gofmt -w` to fix)
+
+go run ./cmd/proxy -config configs/agentcache.yaml   # run locally (:8080)
+go test ./internal/proxy/ -run TestEndToEnd -v       # focused package test
+```
+
+Definition of done for any change: `go build`, `go vet`, `gofmt -l`, and
+`go test -race ./...` all clean. There is no separate lint step beyond `vet` +
+`gofmt`.
+
+---
+
+## The one rule that overrides everything: tenant isolation
+
+**No request may ever be served another tenant's cached response.** This is
+enforced *structurally*, and any new cache/dedup/negative-cache/index you add
+must preserve it:
+
+- `keying.RawHash` hashes the **request body only** — it omits the tenant and, for
+  Gemini, the URL-path model. So **never key an exact structure on `RawHash`
+  alone.** Salt it with the full isolation tuple, length-prefixed:
+  - coalescing → `keying.ExactKey(req)`
+  - storage → `{tenant}:{path}:{provider}:{model}:{hash}` (tenant first)
+  - semantic → `nsKey` (tenant+provider+model+tool-set, each length-prefixed)
+  - failure cache → `shadow.FailureKey(tenant, provider, model, rawHash)`
+- The semantic lane gives each namespace its own vector + BM25 index, so a lookup
+  cannot see another tenant's entries. Keep it that way.
+- Proxy keys must never reach upstream: `auth.InjectCredential` rewrites **every**
+  credential slot the client used, and `ProxyKeyAuth` fails closed on an empty
+  upstream key.
+
+When in doubt, add an isolation test (see `internal/proxy/distributed_e2e_test.go`
+`TestDistributedTenantIsolation`).
+
+---
+
+## Layout & where things live
+
+```
+cmd/proxy/main.go            composition root — wiring lives here, not logic
+internal/provider/           Adapter seam + 4 wire adapters + canonical types.go
+internal/classifier/         ordered first-match lane selection
+internal/cache/              Path/Mode contracts + Modes registry
+  cache/{coalesce,tool,prefix,semantic}/   the lanes
+  cache/{jcs,keying}/        canonicalization + hashing
+internal/store/              KV (ristretto/bbolt/redis) + VectorIndex + distributed
+internal/embed/              Embedder + feature-hashing baseline
+internal/shadow/             learning/safety: logger, threshold, adaptive_ttl,
+                             drift, compare, pattern4/5/6, engine
+internal/auth/               passthrough + proxy-key auth, KeyStore, quota
+internal/cost/               LiteLLM price engine, $-saved
+internal/dashboard/          embedded SPA (index.html) + JSON API + live controls
+internal/obs/                slog + prometheus
+internal/config/             YAML loader + defaults
+internal/proxy/              handler.go (non-stream) + stream.go (SSE)
+configs/agentcache.yaml      documented example config
+```
+
+---
+
+## Key contracts (don't break these signatures lightly)
+
+- `provider.Adapter` — `Name, Routes, Upstream, ModelFromPath, ParseRequest,
+  ParseResponse, EncodeResponse, DecodeStream, EncodeStream, InjectPrefixCache,
+  Pricing`. Optional `provider.StreamPath` (`StreamKind`) for URL-signalled
+  streaming (Gemini only).
+- `cache.Path` — `Name, Lookup, Store`. Optional `cache.Scored` (`LookupScored`)
+  exposes a retrieval score without applying the serve threshold (shadow uses it).
+- `cache.Modes` — runtime mode registry; `Mode/Set/SetDefault/Default/Unset/
+  Snapshot`. **The single source of truth for what serves.** The classifier reads
+  it per request; drift auto-demote and the dashboard write to it.
+- `store.KV` — `Get/Set/Del`. `store.VectorIndex` — `Add/Search/Remove`.
+- `auth.Authenticator` — `Authenticate(*http.Request) (Identity, error)`.
+- The handler is extended via setters, not by widening `proxy.New(...)`:
+  `SetAuth`, `SetObservers`, `EnableFailureCache`. Keep that pattern so existing
+  test call sites stay valid.
+
+---
+
+## Conventions
+
+- Match the surrounding code: heavy doc comments that explain **why** (especially
+  for invariants and non-obvious ordering), small focused files, table-driven
+  tests, `httptest` fake upstreams for proxy tests.
+- Keying must be deterministic and injective — use `jcs.Canonicalize` (RFC 8785)
+  for any JSON that participates in a key, and length-prefix every multi-field
+  string key.
+- `math/rand/v2` for jitter. `log/slog` for logs. Never `time.Now()` inside a
+  workflow-style pure function — stamp at the boundary.
+- New features default **off / safe**: shadow before live, Pattern 6 off,
+  distributed off, dashboard fails closed.
+- After a milestone: `go test -race`, adversarial self-review, commit, then record
+  any non-obvious seam in the persistent memory index.
+
+---
+
+## Gotchas discovered the hard way
+
+- **`chi.Mount(base, h)` does NOT strip the prefix** for a plain `http.Handler`.
+  Wrap in `http.StripPrefix(base, h)` and add a bare-base → `base+"/"` redirect
+  (see `cmd/proxy/main.go` dashboard mount).
+- **Streaming truncation:** some decoders stop reading at a terminator
+  (openai-chat breaks at `data: [DONE]`). Always `io.Copy` the remainder to the
+  client after `DecodeStream` so the stream isn't truncated.
+- **Gemini streaming is URL-signalled** (`:streamGenerateContent`), not a body
+  flag, and is SSE only with `?alt=sse`. Route via `StreamKind`; pass non-SSE
+  array streams through uncached.
+- **Coalescing accounting:** under `singleflight`, do all side-effect accounting
+  (breaker, negative cache, error metric) *inside* the `group.Do` closure so it
+  runs once per real upstream call, not once per coalesced caller.
+- **Redis offline:** `go-redis/v9` and `miniredis/v2` are in the local module
+  cache; the default build needs neither. `go mod tidy` needs network once for a
+  go-redis test-transitive dep.
+- **bbolt has no native TTL** — values carry an 8-byte big-endian expiry header
+  checked on read.
+
+---
+
+## Status
+
+M0–M10 are complete and committed on `m0-baseline` (M0 spine, M2 zero-risk lanes,
+M3 adapters, M4 semantic, M5 hybrid, M6 shadow/learning, M7 risky patterns, M8
+streaming, M9 distributed + auth, M10 cost + dashboard). The only unbuilt
+milestone is **M1** — the standalone `/bench` harness (datasets + baselines
+proving the 40–70% token-reduction claim).
