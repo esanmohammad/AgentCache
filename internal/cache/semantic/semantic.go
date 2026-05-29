@@ -64,8 +64,33 @@ type Path struct {
 	reranker Reranker
 	rrfC     float64
 
+	// thresholdFn, when set, supplies a per-request serve threshold that
+	// overrides the static threshold (Pattern 5 "gated by learned threshold",
+	// PLAN.md §10). It returns ok=false when no learned threshold is available
+	// yet, in which case the static threshold is used. Read-only after wiring.
+	thresholdFn ThresholdFunc
+
 	mu      sync.Mutex
 	corpora map[string]*corpus
+}
+
+// ThresholdFunc returns a per-request serve threshold and whether one applies.
+type ThresholdFunc func(req *provider.CanonicalRequest) (float64, bool)
+
+// SetThresholdFunc installs a learned-threshold provider (Pattern 5). It must be
+// called during wiring, before the path serves traffic; it is not safe to change
+// concurrently with Lookup.
+func (p *Path) SetThresholdFunc(fn ThresholdFunc) { p.thresholdFn = fn }
+
+// serveThreshold resolves the effective serve threshold for req: the learned
+// threshold when available, else the configured static threshold.
+func (p *Path) serveThreshold(req *provider.CanonicalRequest) float64 {
+	if p.thresholdFn != nil {
+		if t, ok := p.thresholdFn(req); ok {
+			return t
+		}
+	}
+	return p.threshold
 }
 
 // New builds a cosine-only semantic path (M4). emb produces query embeddings;
@@ -109,8 +134,9 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 	}
 	// Cosine is the trusted confidence signal in both modes: never serve a
 	// zero/negative or below-threshold match (guards against false hits even at
-	// a pathologically low threshold).
-	if cos <= 0 || cos < p.threshold {
+	// a pathologically low threshold). The threshold is the learned one when
+	// available (Pattern 5), else the configured static threshold.
+	if cos <= 0 || cos < p.serveThreshold(req) {
 		return nil, false, nil
 	}
 	return resp, true, nil
@@ -263,16 +289,24 @@ func (p *Path) corpus(ns string, create bool) *corpus {
 	return c
 }
 
-// nsKey isolates the vector space per tenant, provider and model with a
-// length-prefixed encoding, so the join is injective regardless of which bytes
-// appear in the (client-controlled, unsanitized) model — no value can straddle
-// a separator to collide two distinct triples. This is the cardinal isolation
-// property; it must hold by construction.
+// nsKey isolates the vector space per tenant, provider, model AND available tool
+// set, with a length-prefixed encoding so the join is injective regardless of
+// which bytes appear in the (client-controlled, unsanitized) model — no value
+// can straddle a separator to collide two distinct tuples. This is the cardinal
+// isolation property; it must hold by construction.
+//
+// The tool-set hash (Pattern 5, PLAN.md §10) means a cached tool-selection
+// decision is only retrievable when the same set of tools is on offer; a request
+// presenting a different tool set lands in a different namespace and can never be
+// served a decision referencing a tool it cannot invoke. Tool-less requests all
+// share the empty-set hash, so non-tool traffic is namespaced exactly as before.
 func nsKey(req *provider.CanonicalRequest) string {
-	return fmt.Sprintf("%d:%s%d:%s%d:%s",
+	ts := keying.ToolSetHash(req)
+	return fmt.Sprintf("%d:%s%d:%s%d:%s%d:%s",
 		len(req.Tenant), req.Tenant,
 		len(req.Provider), req.Provider,
-		len(req.Model), req.Model)
+		len(req.Model), req.Model,
+		len(ts), ts)
 }
 
 func valueKey(id string) string { return "sem:" + id }

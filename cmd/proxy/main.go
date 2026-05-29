@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -106,7 +107,25 @@ func main() {
 		TTLMax:          cfg.Learning.TTLMax.D(),
 	}, modesReg, metrics, log)
 
+	// Pattern 5: gate the semantic serve threshold on the learned threshold when
+	// configured (tool_selection.threshold: learned). Falls back to the static
+	// route threshold until a route accumulates enough shadow evidence.
+	if cfg.Patterns.ToolSelection.Threshold == "learned" {
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			sp.SetThresholdFunc(eng.ThresholdForReq)
+		}
+	}
+
 	h := proxy.New(reg, cls, paths, group, metrics, log, eng)
+
+	// Pattern 6 (off by default): per-route opt-in failure caching + circuit
+	// breaker. Enabled when patterns.failure_cache.mode != off.
+	if cfg.Patterns.FailureCache.Mode != config.ModeOff {
+		fc := shadow.NewFailureCache(kv, cfg.Patterns.FailureCache.TTL.D(), cfg.Patterns.FailureCache.Jitter)
+		cb := shadow.NewCircuitBreaker(5, 5*time.Second)
+		h.EnableFailureCache(fc, cb)
+		log.Info("failure cache enabled", "ttl", cfg.Patterns.FailureCache.TTL.D(), "jitter", cfg.Patterns.FailureCache.Jitter)
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)

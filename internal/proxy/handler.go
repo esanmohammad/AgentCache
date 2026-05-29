@@ -34,8 +34,18 @@ type Handler struct {
 	group   *coalesce.Group
 	metrics *obs.Metrics
 	log     *slog.Logger
-	shadow  *shadow.Engine // learning & safety layer; nil disables shadow processing
+	shadow  *shadow.Engine         // learning & safety layer; nil disables shadow processing
+	failure *shadow.FailureCache   // Pattern 6 negative cache; nil = off (default)
+	breaker *shadow.CircuitBreaker // Pattern 6 circuit breaker; nil = off
 	client  *http.Client
+}
+
+// EnableFailureCache turns on Pattern 6 (failure caching + circuit breaker). It
+// is off unless wired here, matching the per-route opt-in default. fc and cb may
+// be set independently, though they are normally used together.
+func (h *Handler) EnableFailureCache(fc *shadow.FailureCache, cb *shadow.CircuitBreaker) {
+	h.failure = fc
+	h.breaker = cb
 }
 
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
@@ -167,14 +177,82 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			}
 		}
 
-		// Miss: coalesce the upstream fetch on the exact (raw-body) hash.
+		// Miss: coalesce the upstream fetch. The coalescing key is the
+		// isolation-salted exact key (tenant+provider+model+body), NOT the bare
+		// body hash — otherwise two tenants (or two URL-path models) with identical
+		// bodies would share a single in-flight upstream call, leaking one tenant's
+		// credentialed response to another. hash (body-only) is still used as the
+		// reqHash log/sample id and as the body component of the failure key.
 		hash, herr := keying.RawHash(req)
 		if herr != nil {
 			hash = "nohash:" + provLabel
 		}
+		coalKey, ckErr := keying.ExactKey(req)
+		if ckErr != nil {
+			coalKey = "nokey:" + tenant + ":" + provLabel + ":" + req.Model
+		}
+
+		// Pattern 6 (off by default): short-circuit a retry storm against a
+		// failing upstream. Order matters: the negative cache is consulted FIRST
+		// (replay a recent retryable error without any breaker/upstream
+		// interaction), then the breaker gates the actual upstream call. This
+		// ordering guarantees that a half-open probe is only admitted when we will
+		// truly reach upstream, so the probe always resolves and the breaker can
+		// never wedge half-open. Both keys are tenant- and model-scoped, so one
+		// tenant's (or model's) failures never affect another.
+		failKey := shadow.FailureKey(tenant, provLabel, req.Model, hash)
+		breakerKey := breakerKeyFor(tenant, provLabel)
+		if h.failure != nil {
+			if e, ok, _ := h.failure.Get(r.Context(), failKey); ok {
+				writeRaw(w, &rawPassthrough{status: e.Status, body: e.Body, ctype: e.CType})
+				h.observe(start, string(dec.Path), provLabel, "failure_cache")
+				return
+			}
+		}
+		if h.breaker != nil && !h.breaker.Allow(breakerKey) {
+			http.Error(w, "upstream circuit open", http.StatusServiceUnavailable)
+			h.observe(start, string(dec.Path), provLabel, "circuit_open")
+			return
+		}
+
+		// All side-effect accounting (breaker, negative cache, upstream-error
+		// metric) happens INSIDE the singleflight function so it runs exactly once
+		// per real upstream call — never once per coalesced caller, which would
+		// over-trip the breaker under concurrent identical load.
 		fetchStart := time.Now()
-		resp, _, derr := h.group.Do(hash, func() (*provider.CanonicalResponse, error) {
-			return h.fetch(r.Context(), ad, ur)
+		resp, _, derr := h.group.Do(coalKey, func() (*provider.CanonicalResponse, error) {
+			fresp, ferr := h.fetch(r.Context(), ad, ur)
+			if ferr != nil {
+				var rp *rawPassthrough
+				if errors.As(ferr, &rp) {
+					if shadow.IsRetryable(rp.status, rp.body) {
+						if h.failure != nil {
+							_ = h.failure.Put(r.Context(), failKey, &shadow.FailureEntry{Status: rp.status, Body: rp.body, CType: rp.ctype})
+						}
+						h.breakerFailure(breakerKey)
+					} else {
+						// A non-retryable response (e.g. 400/401/404) means the
+						// upstream is healthy — it just rejected this request. Resolve
+						// the probe as a success so a client error never trips the
+						// breaker.
+						h.breakerSuccess(breakerKey)
+					}
+					return fresp, ferr
+				}
+				// Transport-level failure (no HTTP response): retryable (status 0).
+				h.metrics.UpstreamErrors.Inc()
+				h.breakerFailure(breakerKey)
+				if h.failure != nil {
+					_ = h.failure.Put(r.Context(), failKey, &shadow.FailureEntry{
+						Status: http.StatusBadGateway,
+						Body:   []byte(`{"error":"upstream unreachable"}`),
+						CType:  "application/json",
+					})
+				}
+				return fresp, ferr
+			}
+			h.breakerSuccess(breakerKey)
+			return fresp, ferr
 		})
 		if derr != nil {
 			var rp *rawPassthrough
@@ -183,7 +261,13 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 				h.observe(start, string(dec.Path), provLabel, "passthrough")
 				return
 			}
-			h.metrics.UpstreamErrors.Inc()
+			// Transport error. When Pattern 6 is on it was negative-cached above; we
+			// serve the same synthetic gateway error to every coalesced caller.
+			if h.failure != nil {
+				writeRaw(w, &rawPassthrough{status: http.StatusBadGateway, body: []byte(`{"error":"upstream unreachable"}`), ctype: "application/json"})
+				h.observe(start, string(dec.Path), provLabel, "passthrough")
+				return
+			}
 			http.Error(w, "upstream error: "+derr.Error(), http.StatusBadGateway)
 			h.observe(start, string(dec.Path), provLabel, "error")
 			return
@@ -238,6 +322,28 @@ func (h *Handler) driftSample(route shadow.Route, hash string, served *provider.
 func isScored(p cache.Path) bool {
 	_, ok := p.(cache.Scored)
 	return ok
+}
+
+// breakerKeyFor builds the circuit-breaker key for a (tenant, provider) pair with
+// a length-prefixed encoding, so injectivity does not depend on any out-of-package
+// invariant about which bytes a tenant id may contain.
+func breakerKeyFor(tenant, provider string) string {
+	return fmt.Sprintf("%d:%s%d:%s", len(tenant), tenant, len(provider), provider)
+}
+
+// breakerSuccess / breakerFailure resolve a circuit-breaker outcome, no-op when
+// the breaker is disabled. Every admitted request must call exactly one of these
+// so a half-open probe always resolves.
+func (h *Handler) breakerSuccess(key string) {
+	if h.breaker != nil {
+		h.breaker.OnSuccess(key)
+	}
+}
+
+func (h *Handler) breakerFailure(key string) {
+	if h.breaker != nil {
+		h.breaker.OnFailure(key)
+	}
 }
 
 // fetch forwards to upstream and returns the parsed canonical response with its

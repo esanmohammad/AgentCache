@@ -214,6 +214,12 @@ func anBlocksFromContent(raw json.RawMessage) []Block {
 		switch p.Type {
 		case "text":
 			blocks = append(blocks, Block{Kind: BlockText, Text: p.Text})
+		case "thinking", "redacted_thinking":
+			// Extended-thinking blocks echoed back in multi-turn requests. We
+			// model them as reasoning so the keying canonical form can strip them
+			// (Pattern 4): reasoning content is nondeterministic and must not bust
+			// the cache. The full request is still replayed verbatim from Raw.
+			blocks = append(blocks, Block{Kind: BlockReasoning, Text: p.Text})
 		case "tool_use":
 			blocks = append(blocks, Block{
 				Kind:     BlockToolUse,

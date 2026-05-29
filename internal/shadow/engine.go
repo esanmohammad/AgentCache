@@ -122,6 +122,20 @@ func (e *Engine) note(msg string, route Route, sim float64, match bool) {
 // dashboard and by promotion decisions.
 func (e *Engine) LearnedThreshold(route Route) (float64, bool) { return e.learner.Threshold(route) }
 
+// ThresholdForReq is the semantic path's learned-threshold provider (Pattern 5):
+// it maps a request to the calibrated serve threshold for its semantic route,
+// returning ok=false when the route has not accumulated enough shadow evidence
+// yet (so the path falls back to its configured static threshold). Wired via
+// semantic.Path.SetThresholdFunc.
+func (e *Engine) ThresholdForReq(req *provider.CanonicalRequest) (float64, bool) {
+	return e.LearnedThreshold(Route{
+		Path:     cache.PathSemantic,
+		Provider: string(req.Provider),
+		Model:    req.Model,
+		Tenant:   req.Tenant,
+	})
+}
+
 // SuggestTTL returns the adaptive TTL for route given its configured base TTL.
 func (e *Engine) SuggestTTL(route Route, base time.Duration) time.Duration {
 	return e.ttl.TTL(route, base)

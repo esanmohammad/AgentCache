@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"sort"
 
 	"agentcache/internal/cache/jcs"
 	"agentcache/internal/provider"
@@ -33,6 +35,66 @@ func RawHash(req *provider.CanonicalRequest) (string, error) {
 	}
 	sum := sha256.Sum256(canon)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// ToolSetHash returns a stable hex SHA-256 over the SET of tools available to a
+// request — each tool's name plus its JCS-canonicalized JSON-Schema — order
+// independent (tools are sorted by name first). It is the Pattern 5 tool-set
+// fingerprint (PLAN.md §10): a tool-selection decision is only valid for the
+// exact set of tools the model could choose from, so the semantic cache
+// namespaces tool-bearing requests by this hash. Two otherwise-identical goals
+// offered different tools therefore never share a cached decision — the
+// structural guard against serving a tool the caller cannot invoke.
+//
+// A request with no tools returns the empty-set hash (a fixed constant), so
+// tool-less traffic all shares one namespace exactly as before.
+func ToolSetHash(req *provider.CanonicalRequest) string {
+	type nt struct {
+		Name   string `json:"name"`
+		Schema string `json:"schema,omitempty"`
+	}
+	items := make([]nt, 0, len(req.Tools))
+	for _, t := range req.Tools {
+		schema := ""
+		if len(t.Schema) > 0 {
+			if cs, err := jcs.Canonicalize(t.Schema); err == nil {
+				schema = string(cs)
+			} else {
+				schema = string(t.Schema)
+			}
+		}
+		items = append(items, nt{Name: t.Name, Schema: schema})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name != items[j].Name {
+			return items[i].Name < items[j].Name
+		}
+		return items[i].Schema < items[j].Schema
+	})
+	b, _ := json.Marshal(items) // []nt always marshals
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ExactKey is the isolation-salted exact key: the length-prefixed (tenant,
+// provider, model) tuple joined with the body RawHash. It is what in-flight
+// coalescing (and any other exact-equality keyed structure) must use instead of
+// the bare RawHash, because RawHash hashes ONLY the request body — which omits
+// the tenant entirely and, for providers that carry the model in the URL path
+// (Gemini), omits the model too. Keying on the body alone would let two tenants
+// (or two models) with identical bodies share one in-flight upstream call,
+// violating tenant/model isolation. Length-prefixing keeps the join injective
+// regardless of which bytes appear in the (client-controlled) model.
+func ExactKey(req *provider.CanonicalRequest) (string, error) {
+	hash, err := RawHash(req)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%s%d:%s%d:%s#%s",
+		len(req.Tenant), req.Tenant,
+		len(req.Provider), req.Provider,
+		len(req.Model), req.Model,
+		hash), nil
 }
 
 // CanonicalHash returns the hex SHA-256 of the keying canonical form of req.
