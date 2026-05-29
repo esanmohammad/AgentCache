@@ -1,0 +1,78 @@
+# AgentCache configuration (PLAN.md §16).
+# All fields are optional; anything omitted falls back to the built-in defaults
+# in config.Default(). Durations accept Go duration strings (e.g. 5m, 1h, 24h).
+server:
+  addr: ":8080"
+
+storage:
+  l2:
+    driver: bbolt # or redis
+    path: ./agentcache.db
+  redis:
+    addr: "" # e.g. localhost:6379
+    distributed: false # opt-in multi-instance mode (shared L2 + pub/sub)
+
+embedder:
+  model: all-MiniLM-L6-v2
+  path: ./models/minilm.onnx
+  dim: 384
+
+cost:
+  prices_path: ./model_prices.json
+  refresh: 24h
+
+providers:
+  openai-chat:
+    upstream: https://api.openai.com
+  openai-responses:
+    upstream: https://api.openai.com
+  anthropic:
+    upstream: https://api.anthropic.com
+  gemini:
+    upstream: https://generativelanguage.googleapis.com
+    api_version: v1beta
+
+# Per-path cache modes (off | shadow | live). Tenant overrides merge on top.
+routes:
+  coalesce:
+    mode: live
+  tool:
+    mode: live
+    ttl: 5m
+    strict: true
+  prefix:
+    mode: live
+    min_prefix_bytes: 1024
+    confirmations: 3
+    anthropic_ttl: 1h
+    gemini_min_explicit_tokens: 2048
+  semantic:
+    mode: shadow # promote to live once thresholds are learned
+    threshold: 0.95
+    ttl: 30m
+    hybrid:
+      bm25: true
+      rrf: true
+      reranker: feature
+
+patterns:
+  reasoning_normalize: true
+  tool_selection:
+    mode: live
+    threshold: learned
+    shadow_sample: 0.05
+  failure_cache:
+    mode: off # opt-in; negative-cache retryable upstream errors
+    ttl: 2s
+    jitter: true
+
+auth:
+  mode: passthrough # or proxy_keys
+
+tenancy:
+  namespace_cache: true
+
+dashboard:
+  enabled: true
+  path: /_ac
+  auth: true

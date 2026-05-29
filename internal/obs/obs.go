@@ -1,0 +1,115 @@
+// Package obs provides observability primitives for the AgentCache proxy: a
+// structured JSON logger and a self-contained Prometheus metric set. All
+// collectors are registered on a private registry so that constructing multiple
+// Metrics values (for example, across tests) never collides with the global
+// default registry. See PLAN.md §11.
+package obs
+
+import (
+	"log/slog"
+	"net/http"
+	"os"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+// NewLogger returns a slog.Logger that emits structured JSON records to stderr.
+// stderr is used so that log output stays separate from any stdout payloads the
+// proxy might emit.
+func NewLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stderr, nil))
+}
+
+// Metrics is the AgentCache Prometheus metric set. Each Metrics owns a private
+// *prometheus.Registry; collectors are registered there rather than on the
+// global default registry, which keeps independent instances isolated.
+type Metrics struct {
+	// Requests counts proxied requests, labelled by cache path, provider, and
+	// the routing decision (for example hit, miss, or forward).
+	Requests *prometheus.CounterVec
+	// HitRatio is the current cache hit ratio in [0, 1].
+	HitRatio prometheus.Gauge
+	// FPRate is the current semantic-cache false-positive rate in [0, 1].
+	FPRate prometheus.Gauge
+	// TokensSaved is the cumulative number of tokens served from cache.
+	TokensSaved prometheus.Counter
+	// USDSaved is the cumulative estimated cost saved, in US dollars.
+	USDSaved prometheus.Counter
+	// Latency observes end-to-end proxy handling latency in seconds.
+	Latency prometheus.Histogram
+	// UpstreamErrors counts failed calls to provider upstreams.
+	UpstreamErrors prometheus.Counter
+	// ShadowDivergence counts shadow-mode lookups whose cached answer diverged
+	// from the live upstream response.
+	ShadowDivergence prometheus.Counter
+
+	reg *prometheus.Registry
+}
+
+// NewMetrics constructs a Metrics with a fresh private registry and registers
+// every collector on it. Calling NewMetrics more than once is safe: each call
+// uses an independent registry, so duplicate-registration panics from the
+// global default registry cannot occur.
+func NewMetrics() *Metrics {
+	reg := prometheus.NewRegistry()
+
+	m := &Metrics{
+		Requests: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "cache_requests_total",
+				Help: "Total proxied requests, labelled by path, provider, and decision.",
+			},
+			[]string{"path", "provider", "decision"},
+		),
+		HitRatio: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "cache_hit_ratio",
+			Help: "Current cache hit ratio in [0, 1].",
+		}),
+		FPRate: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fp_rate",
+			Help: "Current semantic-cache false-positive rate in [0, 1].",
+		}),
+		TokensSaved: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "tokens_saved_total",
+			Help: "Cumulative number of tokens served from cache.",
+		}),
+		USDSaved: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "usd_saved_total",
+			Help: "Cumulative estimated cost saved, in US dollars.",
+		}),
+		Latency: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "proxy_latency_seconds",
+			Help:    "End-to-end proxy handling latency in seconds.",
+			Buckets: prometheus.DefBuckets,
+		}),
+		UpstreamErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "upstream_errors_total",
+			Help: "Total failed calls to provider upstreams.",
+		}),
+		ShadowDivergence: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "shadow_divergence_total",
+			Help: "Total shadow-mode lookups whose cached answer diverged from upstream.",
+		}),
+		reg: reg,
+	}
+
+	reg.MustRegister(
+		m.Requests,
+		m.HitRatio,
+		m.FPRate,
+		m.TokensSaved,
+		m.USDSaved,
+		m.Latency,
+		m.UpstreamErrors,
+		m.ShadowDivergence,
+	)
+
+	return m
+}
+
+// Handler returns an http.Handler that exposes this Metrics' private registry in
+// the Prometheus text exposition format, suitable for mounting at /metrics.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
+}

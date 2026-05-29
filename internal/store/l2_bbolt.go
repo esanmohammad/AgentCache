@@ -1,0 +1,141 @@
+package store
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// bboltBucket is the single bucket all cache entries live in.
+var bboltBucket = []byte("cache")
+
+// bboltHeaderLen is the number of leading bytes used to encode the absolute
+// expiry time of a value. The expiry is stored as a big-endian int64 of Unix
+// nanoseconds; a value of 0 means "never expires". The raw payload follows the
+// header verbatim.
+const bboltHeaderLen = 8
+
+// Bbolt is an L2 (on-disk) KV store backed by go.etcd.io/bbolt. It persists the
+// cache across process restarts and serves as the durable tier behind the
+// in-memory L1 store. bbolt has no native TTL, so each value is prefixed with an
+// 8-byte big-endian Unix-nanosecond expiry that is checked on Get and lazily
+// reclaimed on read. See PLAN.md §8.
+type Bbolt struct {
+	db *bolt.DB
+}
+
+// Compile-time assertion that *Bbolt satisfies the KV interface.
+var _ KV = (*Bbolt)(nil)
+
+// OpenBbolt opens (creating if necessary) the bbolt database file at path and
+// ensures the cache bucket exists. The returned *Bbolt must be closed with
+// Close when no longer needed.
+func OpenBbolt(path string) (*Bbolt, error) {
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("store: open bbolt %q: %w", path, err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		_, berr := tx.CreateBucketIfNotExists(bboltBucket)
+		return berr
+	}); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create bucket %q: %w", bboltBucket, err)
+	}
+	return &Bbolt{db: db}, nil
+}
+
+// Close releases the underlying database file.
+func (b *Bbolt) Close() error {
+	return b.db.Close()
+}
+
+// Get returns the value stored under key. ok is false if the key is absent or
+// has expired. Expired entries are deleted lazily on a best-effort basis (a
+// failure to delete is ignored and does not affect the miss result).
+func (b *Bbolt) Get(ctx context.Context, key string) (val []byte, ok bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	var expired bool
+	err = b.db.View(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(bboltBucket)
+		if bkt == nil {
+			return nil
+		}
+		raw := bkt.Get([]byte(key))
+		if raw == nil || len(raw) < bboltHeaderLen {
+			return nil
+		}
+		expiry := int64(binary.BigEndian.Uint64(raw[:bboltHeaderLen]))
+		if expiry != 0 && time.Now().UnixNano() > expiry {
+			expired = true
+			return nil
+		}
+		// Copy the payload: the slice returned by bbolt is only valid for the
+		// lifetime of the transaction.
+		payload := raw[bboltHeaderLen:]
+		val = make([]byte, len(payload))
+		copy(val, payload)
+		ok = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("store: bbolt get %q: %w", key, err)
+	}
+	if expired {
+		// Best-effort lazy reclaim; ignore any error.
+		_ = b.Del(ctx, key)
+		return nil, false, nil
+	}
+	return val, ok, nil
+}
+
+// Set stores val under key with the given TTL. A ttl <= 0 means the entry never
+// expires. The value is persisted with an 8-byte big-endian expiry header.
+func (b *Bbolt) Set(ctx context.Context, key string, val []byte, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var expiry int64
+	if ttl > 0 {
+		expiry = time.Now().Add(ttl).UnixNano()
+	}
+
+	buf := make([]byte, bboltHeaderLen+len(val))
+	binary.BigEndian.PutUint64(buf[:bboltHeaderLen], uint64(expiry))
+	copy(buf[bboltHeaderLen:], val)
+
+	if err := b.db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(bboltBucket)
+		if bkt == nil {
+			return fmt.Errorf("bucket %q missing", bboltBucket)
+		}
+		return bkt.Put([]byte(key), buf)
+	}); err != nil {
+		return fmt.Errorf("store: bbolt set %q: %w", key, err)
+	}
+	return nil
+}
+
+// Del removes key. Deleting a missing key is not an error.
+func (b *Bbolt) Del(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := b.db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(bboltBucket)
+		if bkt == nil {
+			return nil
+		}
+		return bkt.Delete([]byte(key))
+	}); err != nil {
+		return fmt.Errorf("store: bbolt del %q: %w", key, err)
+	}
+	return nil
+}

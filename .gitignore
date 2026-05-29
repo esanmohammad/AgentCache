@@ -1,0 +1,15 @@
+# Compiled binaries
+/proxy
+/agentcache
+/cmd/proxy/proxy
+agentcache-proxy
+
+# Local cache database (bbolt)
+*.db
+agentcache.db
+
+# Bundled ONNX model (large; fetched separately)
+/models/*.onnx
+
+# Editor / OS noise
+.DS_Store
