@@ -46,9 +46,17 @@ func seed() map[string]Price {
 		"gpt-4o":      {InputPerToken: perM(2.5), OutputPerToken: perM(10)},
 		"gpt-4o-mini": {InputPerToken: perM(0.15), OutputPerToken: perM(0.6)},
 		"gpt-5":       {InputPerToken: perM(1.25), OutputPerToken: perM(10)},
-		// Gemini 3 tier (representative).
+		// Gemini tier (representative).
 		"gemini-3-flash":         {InputPerToken: perM(0.075), OutputPerToken: perM(0.3)},
 		"gemini-3.1-pro-preview": {InputPerToken: perM(1.25), OutputPerToken: perM(5)},
+		"gemini-2.5-flash":       {InputPerToken: perM(0.3), OutputPerToken: perM(2.5)},
+		"gemini-2.0-flash":       {InputPerToken: perM(0.1), OutputPerToken: perM(0.4)},
+		// OpenCode Zen (OpenAI-compatible) open models — representative per-token
+		// equivalents (the Go subscription is flat-rate; these let $-saved render).
+		"kimi-k2.6":         {InputPerToken: perM(0.15), OutputPerToken: perM(2.5)},
+		"glm-5.1":           {InputPerToken: perM(0.15), OutputPerToken: perM(2.0)},
+		"qwen3.6-plus":      {InputPerToken: perM(0.1), OutputPerToken: perM(1.0)},
+		"deepseek-v4-flash": {InputPerToken: perM(0.1), OutputPerToken: perM(1.0)},
 	}
 }
 

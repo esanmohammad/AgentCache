@@ -175,16 +175,30 @@ the dashboard you already have. (No payloads are retained beyond cache TTL.)
 
 ## Status
 
-Built milestone-by-milestone (M0 → M10): the spine, the four cache lanes,
-multi-provider adapters, semantic + hybrid retrieval, the shadow/learning safety
-layer, the risky patterns (live tool-selection, reasoning normalization, failure
-cache), streaming, distributed + multi-tenant auth, and the cost engine +
-dashboard. `go test -race ./...` green; tenant isolation enforced and tested.
+Built milestone-by-milestone (M0 → M10 + the M1 bench): the spine, the four cache
+lanes, multi-provider adapters, semantic + hybrid retrieval, the shadow/learning
+safety layer, the risky patterns (live tool-selection, reasoning normalization,
+failure cache), streaming, distributed + multi-tenant auth, the cost engine +
+dashboard, and the benchmark harness. `go test -race ./...` green; tenant
+isolation enforced and tested.
 
-The remaining piece is the standalone **benchmark harness** that publishes the
-40–70%-token-reduction numbers against GPTCache / LiteLLM / no-cache baselines —
-the proxy already carries the live FP-rate and `$`-saved instrumentation it will
-report against.
+### Proven on real provider APIs
+
+The [live benchmark](./bench/LIVE_REPORT.md) runs the real proxy against real
+endpoints and judges false positives with an LLM (Claude). On a repeat-heavy
+workload across **Claude, Gemini, and OpenCode** (an OpenAI-compatible gateway):
+
+| Provider | Hit rate | Token reduction | FP rate (LLM-judged) | p50 hit vs miss |
+|---|---:|---:|---:|---:|
+| Claude (Haiku 4.5) | 80% | 80% | 0% (0/12) | 0.24ms vs 1.1s |
+| Gemini 2.5 Flash | 60%¹ | 80% | 0% (0/12) | 0.33ms vs 4.5s |
+| OpenCode (kimi-k2.6) | 80% | 80% | 0% (0/12) | 0.29ms vs 5.5s |
+
+A cache hit is **~4,000–20,000× faster** than the live call and spends **zero**
+tokens. The synthetic harness ([bench/REPORT.md](./bench/REPORT.md)) measures FP
+exactly (no LLM judge) and shows the same ~87% reduction with the threshold dial
+holding FP under budget. ¹Gemini's lower hit rate is free-tier rate-limit errors,
+not cache misses. Run it yourself: `go run ./cmd/livebench -provider anthropic,gemini,opencode`.
 
 <div align="center">
 

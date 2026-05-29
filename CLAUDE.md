@@ -137,8 +137,16 @@ configs/agentcache.yaml      documented example config
 
 ## Status
 
-M0–M10 are complete and committed on `m0-baseline` (M0 spine, M2 zero-risk lanes,
-M3 adapters, M4 semantic, M5 hybrid, M6 shadow/learning, M7 risky patterns, M8
-streaming, M9 distributed + auth, M10 cost + dashboard). The only unbuilt
-milestone is **M1** — the standalone `/bench` harness (datasets + baselines
-proving the 40–70% token-reduction claim).
+All milestones M0–M10 **plus M1** are complete and committed on `m0-baseline`
+(spine, zero-risk lanes, adapters, semantic, hybrid, shadow/learning, risky
+patterns, streaming, distributed + auth, cost + dashboard, and the benchmark
+harness). Two bench entrypoints: `cmd/bench` (synthetic, network-free, exact FP)
+and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
+from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
+`bench/LIVE_REPORT.md`.
+
+The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
+`Accept-Encoding`, or a gzip-negotiating client makes the upstream return a
+compressed body the transport won't auto-decompress → adapter parse fails →
+everything passes through uncached. Regression test:
+`internal/proxy/gzip_e2e_test.go`.

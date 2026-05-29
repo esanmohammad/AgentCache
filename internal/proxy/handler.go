@@ -535,9 +535,18 @@ func (h *Handler) buildUpstream(ctx context.Context, ad provider.Adapter, ur ups
 	// Clone the forwarded headers (minus hop-by-hop) into a fresh map so a
 	// credential rewrite never mutates the request snapshot (which a concurrent
 	// shadow/drift fetch may also read).
+	//
+	// Accept-Encoding is dropped deliberately: AgentCache parses, caches, and
+	// re-encodes response bodies, so it must work on plaintext. Forwarding the
+	// client's Accept-Encoding (Go's own transport adds "gzip") would make the
+	// upstream return a compressed body that the Go transport then declines to
+	// auto-decompress (it only decompresses gzip it requested itself), leaving the
+	// adapter to parse gzip bytes — which fails, forcing every response to
+	// passthrough and NEVER cache. By omitting it, this transport negotiates and
+	// transparently decompresses, so the adapter always sees JSON.
 	hdr := make(http.Header, len(ur.header))
 	for k, vs := range ur.header {
-		if isHopByHop(k) {
+		if isHopByHop(k) || http.CanonicalHeaderKey(k) == "Accept-Encoding" {
 			continue
 		}
 		for _, v := range vs {

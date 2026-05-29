@@ -17,6 +17,26 @@ upstream latency) · `-out` (report path).
 
 A sample run is checked in at [REPORT.md](./REPORT.md).
 
+## Live mode (real provider APIs)
+
+`cmd/livebench` runs the same proxy against **real** provider endpoints, so the
+numbers are measured on actual model traffic. False positives are scored by an
+**LLM judge** (Claude) on a sample of surface-variant cache hits, since real
+responses aren't a deterministic ground truth.
+
+```bash
+# keys are read from ~/.anvil/.env (or -env <path>) and NEVER logged
+go run ./cmd/livebench -provider anthropic                 # Claude (default Haiku)
+go run ./cmd/livebench -provider gemini -model gemini-2.5-flash
+go run ./cmd/livebench -provider opencode -model kimi-k2.6  # OpenAI-compatible gateway
+go run ./cmd/livebench -provider anthropic,gemini,opencode -out bench/LIVE_REPORT.md
+```
+
+Flags add `-provider` (comma-separated), `-judge` / `-max-judge` (LLM-judged FP,
+bounded), `-bases` / `-repeats` / `-variants` (workload size), `-opencode-url`.
+**These make real, billable API calls** — keep the workload small. A sample live
+run is checked in at [LIVE_REPORT.md](./LIVE_REPORT.md).
+
 ## What it measures
 
 - **Hit-rate** and **token reduction** vs a no-cache baseline, per workload
