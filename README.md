@@ -170,6 +170,9 @@ the dashboard you already have. (No payloads are retained beyond cache TTL.)
 - **[CODE_FLOW.md](./CODE_FLOW.md)** — how a request moves through the code.
 - **[PLAN.md](./PLAN.md)** — the full design, provider details, and milestones.
 - **[CLAUDE.md](./CLAUDE.md)** — contributor/agent guidance and invariants.
+- **[bench/README.md](./bench/README.md)** — the benchmark harness (synthetic +
+  live), and the checked-in [synthetic](./bench/REPORT.md) and
+  [live](./bench/LIVE_REPORT.md) reports.
 
 ---
 

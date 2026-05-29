@@ -1,3 +1,4 @@
+
 # Embedder spike verdict — ONNX MiniLM (PLAN.md §9, risk #1)
 
 **Question (deferred from M0):** can we run `all-MiniLM-L6-v2` for embeddings

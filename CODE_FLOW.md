@@ -97,10 +97,13 @@ The returned `http.HandlerFunc` runs this sequence:
   `golang.org/x/sync/singleflight`). **All accounting is inside the closure** so it
   runs once per real upstream call:
   - `fresp, ferr := h.fetch(ctx, ad, ur)` → `doUpstream` → `buildUpstream`
-    (clones headers minus hop-by-hop; `auth.InjectCredential` rewrites the
-    credential slot(s) when `ur.upstreamKey` set) → `client.Do` → on 2xx,
-    `ad.ParseResponse` + stamp `Raw`/`CreatedUnix`; non-2xx/unparseable →
-    `*rawPassthrough` error.
+    (clones headers minus hop-by-hop; **drops `Accept-Encoding`** so the transport
+    negotiates gzip itself and transparently decompresses — forwarding the client's
+    `Accept-Encoding` makes the upstream return a gzip body the transport won't
+    decode, so the adapter parses gzip bytes, fails, and every response degrades to
+    an uncached passthrough; `auth.InjectCredential` rewrites the credential
+    slot(s) when `ur.upstreamKey` set) → `client.Do` → on 2xx, `ad.ParseResponse` +
+    stamp `Raw`/`CreatedUnix`; non-2xx/unparseable → `*rawPassthrough` error.
   - On retryable failure → `failure.Put` + `breakerFailure`; non-retryable →
     `breakerSuccess`; success → `breakerSuccess`.
 - Caller side only *writes* the result (no double accounting). Transport error
@@ -218,6 +221,36 @@ distributed mode. `Inject` applies a peer's pushed vector to an existing corpus.
   via `TokenAuthorizer` (constant-time, empty-token = reject all).
 
 ---
+
+## 8. Benchmarking — `internal/bench/`, `cmd/bench`, `cmd/livebench`
+
+Both harnesses build the **real** `proxy.Handler` in-process and replay a workload
+through it; they differ only in the upstream and how false positives are scored.
+
+**Synthetic** (`cmd/bench` → `bench.RunWorkload`):
+- `workload.go` generates deterministic samples (`GenToolExact`, `GenSemantic`,
+  `GenMixed`, `GenConfusable`) — each `Sample{Body, Intent}`.
+- `upstream.go` is the FP ground truth: a fake server mapping `sha256(body) →
+  intent → answer`, counting real calls/tokens and injecting a latency.
+- `runner.go`: `NoCacheRunner` (POSTs straight to the fake upstream) and
+  `AgentCacheRunner` (the proxy with tool+semantic lanes live).
+- `run.go` scores: a hit whose served answer ≠ the sample's intent answer is a
+  *provable* false positive (no LLM). Computes hit-rate, token reduction (vs the
+  no-cache run), FP-rate, p50/p99, `$` saved (via the cost engine through the
+  handler's `dashboard.Stats`), plus `RunCoalesce` (N concurrent identical → 1
+  upstream call) and `RunSweep` (FP/hit-rate vs threshold).
+
+**Live** (`cmd/livebench` → `bench.RunLive`, `live.go`):
+- `LoadEnv` reads provider keys from `~/.anvil/.env` (values never logged).
+- `LiveTarget` shapes a request per provider — `AnthropicTarget` (`/v1/messages`,
+  `x-api-key`), `GeminiTarget` (`/v1beta/...:generateContent`, `x-goog-api-key`),
+  `OpenCodeTarget` (OpenAI-compatible `/v1/chat/completions`, `Bearer`).
+- Each sample goes through the proxy to the real endpoint; hit/miss from
+  `X-AgentCache`, real usage from `ad.ParseResponse`. Token reduction = saved /
+  (saved + spent).
+- FP is **LLM-judged**: `NewAnthropicJudge` asks Claude whether a cached answer is
+  acceptable for the (surface-variant) query it was served for, over a bounded
+  sample of non-exact hits (exact repeats are correct by construction).
 
 ## Decision labels (the `X-AgentCache` header & metrics `decision`)
 

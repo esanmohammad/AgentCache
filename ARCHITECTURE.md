@@ -92,6 +92,10 @@ flowchart TB
 | `internal/obs` | slog JSON logger + a private-registry Prometheus metric set. |
 | `internal/config` | YAML config loader with built-in defaults. |
 | `internal/proxy` | The HTTP front door: `handler.go` (non-stream) + `stream.go` (SSE capture/replay). |
+| `internal/bench` | Benchmark harness: synthetic workloads with a fake-upstream FP ground truth (`cmd/bench`) and a live runner against real APIs with an LLM-judged FP (`cmd/livebench`). |
+
+**Entrypoints (`/cmd`):** `proxy` (the server), `bench` (synthetic benchmark),
+`livebench` (real-API benchmark).
 
 ---
 
@@ -262,9 +266,45 @@ into **every** credential slot the client used.
 
 ---
 
-## 11. Dependencies
+## 11. Benchmarking (`/bench`, `/cmd/bench`, `/cmd/livebench`)
+
+Two harnesses prove the claim "40–70% token reduction with a bounded FP rate":
+
+```mermaid
+flowchart LR
+  subgraph Synthetic["cmd/bench — network-free, exact FP"]
+    W["workload generator<br/>(tool-exact · paraphrase · mixed · confusable)"] --> P1["real proxy"]
+    P1 --> FU["fake upstream = FP ground truth<br/>(body→intent→answer)"]
+    FU --> R1["report: hit-rate · token reduction · FP · p50/p99 · threshold sweep"]
+  end
+  subgraph Live["cmd/livebench — real APIs"]
+    W2["repeat/paraphrase prompts"] --> P2["real proxy"]
+    P2 --> UP["Anthropic · Gemini · OpenCode<br/>(keys from ~/.anvil/.env, never logged)"]
+    P2 --> J["LLM judge (Claude)<br/>→ FP on sampled hits"]
+    UP --> R2["report: real hit-rate · token reduction · latency · $ · judged FP"]
+  end
+```
+
+- **Synthetic** (`cmd/bench`): deterministic from a seed; the fake upstream maps
+  `body → intent → answer`, so a hit serving a different intent's answer is a
+  *provable* false positive — FP is measured exactly, no LLM needed. Also drives
+  the coalescing demo and a threshold sweep (the FP/hit-rate dial).
+- **Live** (`cmd/livebench`): the same proxy against real Anthropic, Gemini, and
+  OpenCode (an OpenAI-compatible gateway) endpoints; false positives are judged by
+  an LLM (Claude) over a sample of paraphrase hits. Sample runs: `bench/REPORT.md`
+  (synthetic), `bench/LIVE_REPORT.md` (live).
+
+> The live harness is also how the **`Accept-Encoding` transfer-encoding rule**
+> was found: a body-transforming proxy must strip `Accept-Encoding` upstream, or
+> the transport returns a gzip body it won't auto-decompress and every response
+> degrades to an uncached passthrough (see CODE_FLOW.md §1f).
+
+---
+
+## 12. Dependencies
 
 `go-chi/chi/v5` · `dgraph-io/ristretto/v2` · `go.etcd.io/bbolt` ·
 `redis/go-redis/v9` (distributed) · `prometheus/client_golang` · `golang.org/x/sync` ·
 `gopkg.in/yaml.v3` · std `log/slog`, `embed`. Tests: `alicebob/miniredis/v2`.
-The default build is a single dependency-light static binary; Redis is opt-in.
+The default build is a single dependency-light static binary; Redis is opt-in,
+and the benchmarks add no production dependencies.

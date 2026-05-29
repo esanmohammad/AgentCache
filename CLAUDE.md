@@ -21,6 +21,9 @@ gofmt -l internal/ cmd/         # must print nothing (run `gofmt -w` to fix)
 
 go run ./cmd/proxy -config configs/agentcache.yaml   # run locally (:8080)
 go test ./internal/proxy/ -run TestEndToEnd -v       # focused package test
+
+go run ./cmd/bench -out bench/REPORT.md              # synthetic benchmark (no network)
+go run ./cmd/livebench -provider anthropic,gemini,opencode  # real-API benchmark (billable; keys from ~/.anvil/.env)
 ```
 
 Definition of done for any change: `go build`, `go vet`, `gofmt -l`, and
@@ -72,7 +75,10 @@ internal/dashboard/          embedded SPA (index.html) + JSON API + live control
 internal/obs/                slog + prometheus
 internal/config/             YAML loader + defaults
 internal/proxy/              handler.go (non-stream) + stream.go (SSE)
+internal/bench/              benchmark harness (workload/upstream/runner/run/report + live.go)
+cmd/{proxy,bench,livebench}/ server, synthetic bench, real-API bench entrypoints
 configs/agentcache.yaml      documented example config
+bench/{REPORT,LIVE_REPORT}.md  checked-in sample benchmark runs
 ```
 
 ---
@@ -115,6 +121,12 @@ configs/agentcache.yaml      documented example config
 
 ## Gotchas discovered the hard way
 
+- **Strip `Accept-Encoding` upstream.** A body-transforming proxy must not forward
+  the client's `Accept-Encoding`: Go's transport adds `gzip` itself and only
+  auto-decompresses the gzip it requested, so forwarding it makes the upstream
+  return a gzip body the adapter then fails to parse → every response degrades to
+  an uncached passthrough. `buildUpstream` drops it; regression in
+  `internal/proxy/gzip_e2e_test.go`. (Found by the live bench.)
 - **`chi.Mount(base, h)` does NOT strip the prefix** for a plain `http.Handler`.
   Wrap in `http.StripPrefix(base, h)` and add a bare-base → `base+"/"` redirect
   (see `cmd/proxy/main.go` dashboard mount).
