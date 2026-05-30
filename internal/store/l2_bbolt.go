@@ -15,11 +15,28 @@ var _ Scanner = (*Bbolt)(nil)
 // bboltBucket is the single bucket all cache entries live in.
 var bboltBucket = []byte("cache")
 
-// bboltHeaderLen is the number of leading bytes used to encode the absolute
-// expiry time of a value. The expiry is stored as a big-endian int64 of Unix
-// nanoseconds; a value of 0 means "never expires". The raw payload follows the
-// header verbatim.
-const bboltHeaderLen = 8
+// Persisted-value header layout (M22.2):
+//
+//	[0]      1-byte format version
+//	[1:9]    8-byte big-endian Unix-nanosecond expiry (0 = never)
+//	[9:]     the payload verbatim
+//
+// The leading version byte lets a future on-disk format change (encryption, a
+// CanonicalResponse schema change, a new TTL encoding) be detected on read: a
+// value whose version does not match bboltFormatVersion is treated as a CLEAN
+// MISS and lazily reclaimed — the same self-healing behavior as an expired entry
+// or an undecryptable encrypted value. So bumping the format invalidates old
+// entries safely (they re-populate) rather than mis-parsing them. Operators who
+// want a hard cutover should point at a fresh DB path; the version byte is the
+// soft, automatic guard. Pre-M22.2 entries (8-byte header, no version byte) do
+// not match version 1 — their first byte is the high byte of a Unix-nano expiry
+// (~0x17) or 0x00 for "never", never 0x01 — so they are reclaimed as stale.
+const (
+	bboltFormatVersion byte = 1
+	bboltVersionLen         = 1
+	bboltExpiryLen          = 8
+	bboltHeaderLen          = bboltVersionLen + bboltExpiryLen // 9
+)
 
 // Bbolt is an L2 (on-disk) KV store backed by go.etcd.io/bbolt. It persists the
 // cache across process restarts and serves as the durable tier behind the
@@ -64,7 +81,7 @@ func (b *Bbolt) Get(ctx context.Context, key string) (val []byte, ok bool, err e
 		return nil, false, err
 	}
 
-	var expired bool
+	var reclaim bool // expired OR a foreign/old format version: clean miss + lazy delete
 	err = b.db.View(func(tx *bolt.Tx) error {
 		bkt := tx.Bucket(bboltBucket)
 		if bkt == nil {
@@ -74,9 +91,15 @@ func (b *Bbolt) Get(ctx context.Context, key string) (val []byte, ok bool, err e
 		if raw == nil || len(raw) < bboltHeaderLen {
 			return nil
 		}
-		expiry := int64(binary.BigEndian.Uint64(raw[:bboltHeaderLen]))
+		if raw[0] != bboltFormatVersion {
+			// A value written in a different on-disk format: treat as a clean miss and
+			// reclaim it, so a format bump self-heals instead of mis-parsing the bytes.
+			reclaim = true
+			return nil
+		}
+		expiry := int64(binary.BigEndian.Uint64(raw[bboltVersionLen:bboltHeaderLen]))
 		if expiry != 0 && time.Now().UnixNano() > expiry {
-			expired = true
+			reclaim = true
 			return nil
 		}
 		// Copy the payload: the slice returned by bbolt is only valid for the
@@ -90,7 +113,7 @@ func (b *Bbolt) Get(ctx context.Context, key string) (val []byte, ok bool, err e
 	if err != nil {
 		return nil, false, fmt.Errorf("store: bbolt get %q: %w", key, err)
 	}
-	if expired {
+	if reclaim {
 		// Best-effort lazy reclaim; ignore any error.
 		_ = b.Del(ctx, key)
 		return nil, false, nil
@@ -111,7 +134,8 @@ func (b *Bbolt) Set(ctx context.Context, key string, val []byte, ttl time.Durati
 	}
 
 	buf := make([]byte, bboltHeaderLen+len(val))
-	binary.BigEndian.PutUint64(buf[:bboltHeaderLen], uint64(expiry))
+	buf[0] = bboltFormatVersion
+	binary.BigEndian.PutUint64(buf[bboltVersionLen:bboltHeaderLen], uint64(expiry))
 	copy(buf[bboltHeaderLen:], val)
 
 	if err := b.db.Update(func(tx *bolt.Tx) error {

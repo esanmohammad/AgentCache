@@ -1,0 +1,94 @@
+name: ci
+
+# AgentCache CI (M22.1). Runs the definition-of-done gate for the DEFAULT build,
+# a deps-purity job that protects the single-static-binary headline (no
+# onnxruntime / OpenTelemetry in the default dependency graph), and the tagged
+# builds. A stray import behind a build tag leaking into the default build is the
+# exact failure this matrix is designed to catch.
+
+on:
+  push:
+    branches: [main, m0-baseline]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: default build + race gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build
+        run: go build ./...
+      - name: vet
+        run: go vet ./...
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l internal/ cmd/)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needs to run on:"; echo "$unformatted"; exit 1
+          fi
+      - name: test (race)
+        run: go test -race -count=1 ./...
+
+  deps-purity:
+    name: deps purity (no onnx / otel in the default build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # The single static binary headline: the DEFAULT build must link neither the
+      # ONNX runtime nor OpenTelemetry. Those live behind //go:build onnx / otel.
+      - name: assert default deps contain no onnxruntime / opentelemetry
+        run: |
+          deps="$(go list -deps ./... )"
+          if echo "$deps" | grep -E 'onnxruntime|go\.opentelemetry\.io'; then
+            echo "::error::default build leaked a tagged dependency (onnxruntime/opentelemetry)"
+            exit 1
+          fi
+          echo "default dependency graph is clean (no onnxruntime / opentelemetry)"
+
+  otel-build:
+    name: tagged build — otel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build -tags otel
+        run: go build -tags otel ./...
+      - name: vet -tags otel
+        run: go vet -tags otel ./...
+      - name: test -tags otel (obs)
+        run: go test -tags otel -count=1 ./internal/obs/
+
+  onnx-build:
+    name: tagged build — onnx (best-effort)
+    runs-on: ubuntu-latest
+    # The ONNX backend needs cgo + a libonnxruntime shared library + a model file,
+    # which are not provisioned here, so this job is informational rather than
+    # blocking. It still catches Go-level compile breakage in the tagged files.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: vet -tags onnx (compile-check the tagged files)
+        run: go vet -tags onnx ./internal/embed/ ./internal/bench/
+
+  # gemini_cachedcontent is a roadmap tag (M16 follow-on) with no compiled code
+  # yet; it is intentionally NOT built here. Add a matrix entry when that backend
+  # lands so its tagged build is gated from day one.

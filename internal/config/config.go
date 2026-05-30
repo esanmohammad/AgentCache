@@ -245,6 +245,11 @@ type RouteCfg struct {
 	// semantic lane (turns a hit into a miss when query and candidate differ in a
 	// negation/antonym token). Read by routes.semantic only.
 	NegationGuard bool `yaml:"negation_guard,omitempty"`
+	// MaxVectors caps the per-namespace brute vector index (M22.8); when a new
+	// entry would exceed it the least-recently-written vector is evicted, bounding
+	// memory/latency as a real embedder grows the corpus. 0 = unbounded (default).
+	// Read by routes.semantic only.
+	MaxVectors int `yaml:"max_vectors,omitempty"`
 }
 
 type Hybrid struct {

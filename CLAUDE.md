@@ -157,7 +157,29 @@ and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
 from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
 `bench/LIVE_REPORT.md`.
 
-**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far (Phase 0 + 1 + M16):**
+**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) is COMPLETE — M11–M22 all done
+(Phase 0 + 1 + 1b + 2 + the M22 backstops):**
+M19 (observability, all default-off: request correlation — chi `RequestID` →
+`obs.RequestLogger` sets `X-AgentCache-Request-Id` + a request-scoped slog logger,
+optional upstream forward carrying neither tenant nor credential; OpenTelemetry
+spans behind `//go:build otel` via an in-file slog `SpanExporter`, default build
+stays otel-free; structured audit log `obs.AuditLog` for mode changes / key
+mint+revoke / auth-denied (key fingerprint only) / purge; `cache.Modes.SetAuditHook`
+fires once-per-committed-mutation outside the lock), M20 (quota + backpressure +
+sampling cost ceiling, default-off/unlimited: token-bucket `QuotaLimiter` with a
+reaped tenant map + `Close`; `auth.Limiter` seam (R8-widened `SetAuth`);
+`RedisLimiter` cluster-global counter via an atomic self-healing Lua INCR+PEXPIRE,
+fail-open; `PassthroughAuthWithQuota`; `shadow.samplingGovernor` per-route + global
+USD/min ceiling on the billable live sampling), M21 (benchmark credibility: a
+disjoint-vocab `reworded` gold workload that the bag baseline MUST miss
+(DIAGNOSTIC, recall<10%) and a real embedder MEASURES under `-tags onnx`; external
+baseline behind the Runner seam; Wilson 95% CI on live FP; cross-family + gold
+judges; every report appends "What this benchmark does NOT prove"), and the M22
+backstops (CI matrix + deps-purity job; 1-byte cache-format version prefix on the
+bbolt header — foreign format = clean miss + self-heal; soak tests for in-flight
+shed + SSE drain-on-shutdown + reaper-no-leak; `pattern5_test.go`; per-namespace
+`Brute` vector cap + LRU; distributed hydration refuses mismatched embedder
+identity/dim on BOTH hydrate and broadcast paths). Earlier phases:**
 M11 (graceful shutdown, server timeouts, `/readyz`, body cap, in-flight + upstream
 limits — all default-off), M12 (adaptive TTL wired into the tool & semantic store
 path, `learning.adaptive_ttl`, default off), M13 (cost-price refresh ticker,
@@ -212,11 +234,18 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
   serve veto (`semantic.Path.SetRefuseLiveServe`, the M22.6 serve-time gate) now
   refuses live semantic on the bag baseline regardless of any mode flip — so a
   hydrated/broadcast live-semantic override can NOT re-enable unsafe serving.
-- Not yet built: request-correlation / OTel tracing / control-plane audit log (M19),
-  quota+sampling-budget hardening (M20), benchmark credibility (M21), explicit
-  Gemini `cachedContent` (M16 follow-on), and the durable cluster-CONSENSUS layer
-  the M17 best-effort propagation lacks. See PLAN_V2 §6 for cross-cutting backstops
-  (CI deps-purity, cache-format versioning, pattern5 tests, vector cap/LRU, etc.).
+- Still roadmap (genuinely NOT built): explicit Gemini `cachedContent` (M16
+  follow-on — synchronous remote-resource lifecycle on the hot path is unsafe), and
+  the durable cluster-CONSENSUS layer the M17 best-effort propagation lacks
+  (concurrent conflicting cross-node writes to one route may transiently diverge).
+  The **OTel tracing** and **ONNX embedder** backends compile only under their build
+  tags (`otel` / `onnx`) and are NOT exercised by the default dev/CI gate — validate
+  the pinned otel SDK / `onnxruntime_go` API on the first tagged build (otel is
+  cache-validated to compile+run; onnx still needs cgo + libonnxruntime + a model).
+  The default `go list -deps` is asserted otel/onnx-free by the M22.1 CI deps-purity
+  job. The M22.9 embedder-identity hydration guard is a misconfiguration backstop
+  (heterogeneous same-dim/different-model cluster); correctly-configured peers share
+  one identity.
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a

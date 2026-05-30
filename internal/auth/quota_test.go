@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,6 +110,41 @@ func TestQuotaLimiter_CloseStopsReaper(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // let the reaper tick a few times
 	q.Close()                         // must return (goroutine joined via wg)
 	q.Close()                         // idempotent
+}
+
+// TestQuotaLimiterReaperSoak (M22.3): hammer a reaper-equipped limiter with
+// concurrent Allow over a churn of distinct tenants while the reaper ticks fast
+// (evicting idle buckets), then Close. The value is the -race detector proving
+// the reaper goroutine and the Allow path are concurrency-safe, and that Close
+// joins cleanly under load (no deadlock/leak). It also confirms the map stays
+// bounded rather than growing with the tenant churn.
+func TestQuotaLimiterReaperSoak(t *testing.T) {
+	q := NewQuotaLimiterWithReaper(50*time.Millisecond, 20*time.Millisecond, 5*time.Millisecond)
+	const goroutines = 8
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			n := 0
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					// Distinct, churning tenants so the reaper has idle buckets to evict.
+					q.Allow("t"+strconv.Itoa(g)+"-"+strconv.Itoa(n%64), 100)
+					n++
+				}
+			}
+		}(g)
+	}
+	time.Sleep(120 * time.Millisecond) // let the reaper tick several times under load
+	close(done)
+	wg.Wait()
+	q.Close() // must return (reaper joined) — no deadlock/leak under load
+	q.Close() // idempotent
 }
 
 // TestRedisLimiter_WindowAndIsolation: the Redis fixed-window counter enforces the

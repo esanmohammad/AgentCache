@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -256,7 +257,17 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	if cfg.Embedder.Dim > 0 && idxDim != cfg.Embedder.Dim {
 		log.Warn("embedder dim differs from config; using the embedder's", "embedder_dim", idxDim, "config_dim", cfg.Embedder.Dim)
 	}
-	newIndex := func() store.VectorIndex { return store.NewBrute(idxDim) }
+	// Per-namespace vector index, optionally capped with LRU eviction (M22.8) so a
+	// real embedder driving corpus growth can't make the brute index a memory/
+	// latency DoS. 0 = unbounded (default).
+	newIndex := func() store.VectorIndex { return store.NewBruteCapped(idxDim, cfg.Routes.Semantic.MaxVectors) }
+	// embedderIdentity stamps the embedder kind+dim so a distributed peer running a
+	// different embedder refuses to hydrate incompatible vectors (M22.9).
+	embKind := "bag"
+	if d, ok := emb.(embed.Described); ok {
+		embKind = string(d.Kind())
+	}
+	embedderIdentity := embKind + ":" + strconv.Itoa(idxDim)
 	semThreshold := cfg.Routes.Semantic.Threshold
 	semTTL := cfg.Routes.Semantic.TTL.D()
 
@@ -392,6 +403,10 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	if rkv != nil && bus != nil {
 		if sp, ok := semanticPath.(*semantic.Path); ok {
 			repl := store.NewRedisVectorReplicator(rkv.Client(), bus)
+			// Refuse to hydrate vectors from a peer running a different embedder
+			// (different dim, or same dim but a different model) — incompatible cosine
+			// would silently corrupt retrieval (M22.9). Fail toward an empty namespace.
+			repl.SetEmbedderIdentity(embedderIdentity, idxDim)
 			sp.SetDistributor(repl)
 			if lerr := repl.Listen(ctx, sp.Inject); lerr != nil {
 				log.Warn("listen vector updates", "err", lerr)

@@ -19,16 +19,40 @@ type Brute struct {
 	vecs [][]float32
 	meta []map[string]string
 	pos  map[string]int // id -> slot
+	// max bounds the number of vectors a single (per-namespace) index holds (0 =
+	// unbounded, the default). When full, inserting a NEW id evicts the
+	// least-recently-WRITTEN entry (M22.8) — a per-namespace memory ceiling so a
+	// real embedder driving corpus growth cannot turn the brute index into a
+	// latency/memory DoS. Recency is by last write (insert or re-store); reads do
+	// NOT refresh it — a deliberate cheap simplification (a true read-LRU or HNSW is
+	// the follow-on for large corpora). used[i] is slot i's write tick; clock is the
+	// monotonic source.
+	max   int
+	used  []uint64
+	clock uint64
 }
 
-// NewBrute returns an empty index for vectors of the given dimensionality.
+// NewBrute returns an empty, UNBOUNDED index for vectors of the given
+// dimensionality (the historical default; no eviction).
 func NewBrute(dim int) *Brute {
 	return &Brute{dim: dim, pos: make(map[string]int)}
 }
 
+// NewBruteCapped returns an index bounded to at most maxEntries vectors, evicting
+// the least-recently-written entry when a new id would exceed the cap. maxEntries
+// <= 0 is unbounded (identical to NewBrute).
+func NewBruteCapped(dim, maxEntries int) *Brute {
+	b := NewBrute(dim)
+	if maxEntries > 0 {
+		b.max = maxEntries
+	}
+	return b
+}
+
 // Add inserts or replaces the vector for id. Vectors whose length does not
 // match the index dimensionality are ignored (defensive; a mismatched embedder
-// should never reach here).
+// should never reach here). When a cap is set and a NEW id would exceed it, the
+// least-recently-written existing entry is evicted first.
 func (b *Brute) Add(id string, vec []float32, meta map[string]string) {
 	if b.dim > 0 && len(vec) != b.dim {
 		return
@@ -46,15 +70,37 @@ func (b *Brute) Add(id string, vec []float32, meta map[string]string) {
 	meta = m
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.clock++
 	if i, ok := b.pos[id]; ok {
 		b.vecs[i] = cp
 		b.meta[i] = meta
+		b.used[i] = b.clock // a re-store refreshes recency
 		return
+	}
+	// New id: enforce the cap by evicting the least-recently-written entry.
+	if b.max > 0 && len(b.ids) >= b.max {
+		b.evictLRULocked()
 	}
 	b.pos[id] = len(b.ids)
 	b.ids = append(b.ids, id)
 	b.vecs = append(b.vecs, cp)
 	b.meta = append(b.meta, meta)
+	b.used = append(b.used, b.clock)
+}
+
+// evictLRULocked removes the slot with the smallest write tick. Caller holds the
+// write lock and has confirmed the index is non-empty.
+func (b *Brute) evictLRULocked() {
+	if len(b.ids) == 0 {
+		return
+	}
+	minSlot := 0
+	for i := 1; i < len(b.used); i++ {
+		if b.used[i] < b.used[minSlot] {
+			minSlot = i
+		}
+	}
+	b.removeSlotLocked(minSlot)
 }
 
 // Search returns the top-k entries by cosine similarity (dot product of
@@ -99,16 +145,25 @@ func (b *Brute) Remove(id string) {
 	if !ok {
 		return
 	}
+	b.removeSlotLocked(i)
+}
+
+// removeSlotLocked swap-removes slot i, keeping ids/vecs/meta/used and the pos
+// index consistent. Caller holds the write lock.
+func (b *Brute) removeSlotLocked(i int) {
+	id := b.ids[i]
 	last := len(b.ids) - 1
 	if i != last {
 		b.ids[i] = b.ids[last]
 		b.vecs[i] = b.vecs[last]
 		b.meta[i] = b.meta[last]
+		b.used[i] = b.used[last]
 		b.pos[b.ids[i]] = i
 	}
 	b.ids = b.ids[:last]
 	b.vecs = b.vecs[:last]
 	b.meta = b.meta[:last]
+	b.used = b.used[:last]
 	delete(b.pos, id)
 }
 

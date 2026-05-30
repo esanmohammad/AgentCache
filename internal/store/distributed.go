@@ -238,6 +238,52 @@ func nsOfID(id string) string {
 type RedisVectorReplicator struct {
 	c   *redis.Client
 	bus Bus
+	// embedderID + expectedDim guard cross-instance hydration (M22.9). A peer
+	// running a DIFFERENT embedder (different dim, or same dim but a different
+	// model) produces vectors whose cosine against this instance's query vectors is
+	// meaningless — silently corrupting retrieval. embedderID (e.g. "onnx:384") is
+	// persisted per namespace on Replicate and checked on Hydrate: a namespace whose
+	// stored identity differs is REFUSED (hydrated empty — fail toward an empty
+	// namespace, never corrupt). expectedDim is a per-vector belt-and-suspenders
+	// check (skip any wrong-length vector). Both empty/0 = no guard (single-embedder
+	// deployments, byte-identical to pre-M22.9).
+	embedderID  string
+	expectedDim int
+}
+
+// SetEmbedderIdentity installs the local embedder's identity (a stable string such
+// as "onnx:384") and expected vector dimensionality for the cross-instance
+// hydration guard (M22.9). Wiring-time only.
+func (r *RedisVectorReplicator) SetEmbedderIdentity(id string, dim int) {
+	r.embedderID = id
+	r.expectedDim = dim
+}
+
+// vecMetaKey holds a namespace's embedder identity, so a peer can detect a
+// mismatched embedder before hydrating that namespace's vectors.
+func vecMetaKey(ns string) string { return "vecid:" + ns }
+
+// dimOK reports whether a vector is safe to add given the per-vector dim guard.
+func (r *RedisVectorReplicator) dimOK(vec []float32) bool {
+	return r.expectedDim <= 0 || len(vec) == r.expectedDim
+}
+
+// foreignNamespace reports whether ns was DEFINITIVELY written by a different
+// embedder than the local one (M22.9). It guards BOTH the bulk Hydrate path and
+// the per-vector Listen broadcast path, so a same-dim/different-model peer cannot
+// slip a vector into an already-materialized namespace via a broadcast (the
+// Hydrate-only guard would miss that). Returns false — i.e. allow — when no local
+// identity is configured, the namespace carries no stamp, or the lookup errs
+// (fail-open: a transient Redis blip must not silently drop replication; the
+// per-vector dimOK check still applies). The Get is bounded so it never stalls.
+func (r *RedisVectorReplicator) foreignNamespace(ctx context.Context, ns string) bool {
+	if r.embedderID == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, replicationBudget)
+	defer cancel()
+	got, err := r.c.Get(ctx, vecMetaKey(ns)).Result()
+	return err == nil && got != "" && got != r.embedderID
 }
 
 // replicationBudget bounds each Redis operation on the replication/hydration
@@ -268,6 +314,12 @@ func (r *RedisVectorReplicator) Replicate(id string, vec []float32, meta map[str
 		pipe := r.c.Pipeline()
 		pipe.Set(ctx, vecKey(id), blob, ttl)
 		pipe.SAdd(ctx, vecNSKey(ns), id)
+		// Stamp the namespace with this instance's embedder identity (M22.9) so a
+		// peer with a different embedder refuses to hydrate it. All correctly-
+		// configured peers share one identity, so this is idempotent.
+		if r.embedderID != "" {
+			pipe.Set(ctx, vecMetaKey(ns), r.embedderID, ttl)
+		}
 		if ttl > 0 {
 			// Bound the membership set's lifetime to the freshest entry written to
 			// it; each new write refreshes it, and stale members are pruned on
@@ -290,6 +342,13 @@ func (r *RedisVectorReplicator) Replicate(id string, vec []float32, meta map[str
 func (r *RedisVectorReplicator) Hydrate(ctx context.Context, ns string, add func(id string, vec []float32, meta map[string]string)) error {
 	ctx, cancel := context.WithTimeout(ctx, replicationBudget)
 	defer cancel()
+	// Embedder-identity guard (M22.9): if the namespace was written by a different
+	// embedder, its vectors are incompatible with this instance's query vectors, so
+	// REFUSE the whole namespace (hydrate empty) rather than corrupt retrieval. A
+	// missing/identical identity, or no local identity configured, hydrates normally.
+	if r.foreignNamespace(ctx, ns) {
+		return fmt.Errorf("store: hydrate %q refused: namespace written by a different embedder than local %q (incompatible vectors)", ns, r.embedderID)
+	}
 	ids, err := r.c.SMembers(ctx, vecNSKey(ns)).Result()
 	if err != nil {
 		return fmt.Errorf("store: hydrate smembers %q: %w", ns, err)
@@ -308,6 +367,9 @@ func (r *RedisVectorReplicator) Hydrate(ctx context.Context, ns string, add func
 		if json.Unmarshal(b, &vb) != nil {
 			continue
 		}
+		if !r.dimOK(vb.Vec) {
+			continue // wrong-dimension vector (M22.9): skip rather than corrupt the index
+		}
 		add(id, vb.Vec, vb.Meta)
 	}
 	return nil
@@ -324,6 +386,16 @@ func (r *RedisVectorReplicator) Listen(ctx context.Context, inject func(id strin
 		}
 		var vb vecBlob
 		if json.Unmarshal(b, &vb) != nil {
+			return
+		}
+		if !r.dimOK(vb.Vec) {
+			return // wrong-dimension vector (M22.9): skip rather than corrupt the index
+		}
+		// Mirror Hydrate's identity guard on the broadcast path (M22.9): refuse a
+		// vector from a namespace stamped by a different embedder, so a
+		// same-dim/different-model peer cannot slip a vector into an
+		// already-materialized namespace.
+		if r.foreignNamespace(context.Background(), nsOfID(id)) {
 			return
 		}
 		inject(id, vb.Vec, vb.Meta)

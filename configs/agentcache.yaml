@@ -152,6 +152,8 @@ routes:
     ttl: 30m
     negation_guard: false # default-off serve veto: never serve a polarity-inverted
     # candidate ("approve" vs "deny", "safe" vs "not safe"). Only turns a hit into a miss.
+    max_vectors: 0 # per-namespace vector cap (M22.8); >0 enables LRU eviction so a
+    # real embedder's corpus growth can't make the brute index a memory/latency DoS.
     hybrid:
       bm25: true
       rrf: true
