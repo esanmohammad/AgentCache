@@ -28,6 +28,49 @@ type Config struct {
 	Dashboard     Dashboard           `yaml:"dashboard"`
 	Validity      Validity            `yaml:"validity"`
 	ControlPlane  ControlPlane        `yaml:"control_plane"`
+	Security      Security            `yaml:"security"`
+	Admin         Admin               `yaml:"admin"`
+}
+
+// Security configures M18's default-off encryption-at-rest and PII redaction.
+// Both are zero/false in Default(); enabling either is an explicit opt-in that
+// preserves isolation and the static binary.
+type Security struct {
+	Encryption Encryption `yaml:"encryption"`
+	Redaction  Redaction  `yaml:"redaction"`
+}
+
+// Encryption wraps the durable cache tier (bbolt / shared Redis) with AES-256-GCM
+// at rest. The key is 64 hex chars or base64 (32 bytes); set exactly one of Key /
+// KeyFile. Enabling encryption invalidates a pre-existing plaintext DB (old values
+// read as clean misses and re-populate sealed) — point it at a fresh path.
+type Encryption struct {
+	Enabled bool   `yaml:"enabled"`
+	Key     string `yaml:"key,omitempty"`      // inline 64-hex or base64 (never logged)
+	KeyFile string `yaml:"key_file,omitempty"` // path to a file holding the key
+}
+
+// Redaction scrubs PII at the cache Store boundary: the request is scrubbed before
+// keying and the response is stored as a scrubbed copy (the client still gets the
+// true upstream bytes). Deterministic and LOSSY (changes the keyspace), so off by
+// default.
+type Redaction struct {
+	Enabled     bool     `yaml:"enabled"`
+	Emails      bool     `yaml:"emails,omitempty"`
+	Phones      bool     `yaml:"phones,omitempty"`
+	CreditCards bool     `yaml:"credit_cards,omitempty"`
+	IPs         bool     `yaml:"ips,omitempty"`
+	Patterns    []string `yaml:"patterns,omitempty"`    // extra custom regexes
+	Placeholder string   `yaml:"placeholder,omitempty"` // default "[REDACTED]"
+}
+
+// Admin configures the token-gated operations API (M18): tenant-scoped purge and
+// runtime proxy-key management. Mounted ONLY when Enabled && Token != "" (fail
+// closed). Purge gates the /admin/purge routes specifically.
+type Admin struct {
+	Enabled bool   `yaml:"enabled"`
+	Token   string `yaml:"token,omitempty"`
+	Purge   bool   `yaml:"purge,omitempty"`
 }
 
 // ControlPlane configures the durable + cluster-global mode control plane (M17):
@@ -75,6 +118,18 @@ type Server struct {
 	MaxInFlight int `yaml:"max_in_flight,omitempty"`
 	// MaxUpstreamConcurrency bounds concurrent upstream round-trips. 0 = unlimited.
 	MaxUpstreamConcurrency int `yaml:"max_upstream_concurrency,omitempty"`
+	// TLS enables in-binary TLS/mTLS termination (M18). Default off (plain HTTP).
+	TLS TLS `yaml:"tls,omitempty"`
+}
+
+// TLS configures in-binary TLS (and optional mTLS) for the proxy listener (M18).
+// When Enabled, the server serves HTTPS using CertFile/KeyFile; a non-empty
+// ClientCAFile additionally requires and verifies a client certificate (mTLS).
+type TLS struct {
+	Enabled      bool   `yaml:"enabled"`
+	CertFile     string `yaml:"cert_file,omitempty"`
+	KeyFile      string `yaml:"key_file,omitempty"`
+	ClientCAFile string `yaml:"client_ca_file,omitempty"` // set => require+verify client certs (mTLS)
 }
 
 type Storage struct {
@@ -95,6 +150,12 @@ type Redis struct {
 	// Default off — cache keys are content-deterministic, so this only matters for
 	// a deliberate same-key content change.
 	InvalidateOnOverwrite bool `yaml:"invalidate_on_overwrite,omitempty"`
+	// Password / DB / TLS harden the Redis connection (M18). Password is the AUTH
+	// secret (never logged); DB is the logical database index; TLS dials over TLS
+	// (system root CAs). All default to off/empty/0.
+	Password string `yaml:"password,omitempty"`
+	DB       int    `yaml:"db,omitempty"`
+	TLS      bool   `yaml:"tls,omitempty"`
 }
 
 type Embedder struct {

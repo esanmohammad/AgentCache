@@ -7,6 +7,14 @@ schema_version: 1
 
 server:
   addr: ":8080"
+  # In-binary TLS / mTLS (M18, default off → plain HTTP). When enabled, serves
+  # HTTPS with cert_file/key_file; a non-empty client_ca_file additionally REQUIRES
+  # and verifies a client certificate (mTLS).
+  # tls:
+  #   enabled: true
+  #   cert_file: ./tls/server.crt
+  #   key_file: ./tls/server.key
+  #   client_ca_file: ./tls/clients-ca.crt   # set => mTLS
   # Production hardening (M11). There is deliberately NO write_timeout: a global
   # write deadline would truncate long SSE streams. Slow-client protection comes
   # from the header/read/idle timeouts; per-stream deadlines are opt-in below.
@@ -26,6 +34,11 @@ storage:
   redis:
     addr: "" # e.g. localhost:6379
     distributed: false # opt-in multi-instance mode (shared L2 + pub/sub)
+    # Connection hardening (M18, all default off/empty/0). password is the AUTH
+    # secret (never logged); db is the logical database; tls dials over TLS.
+    # password: ""
+    # db: 0
+    # tls: false
 
 # Durable + cluster-global mode control plane (M17). When durable, per-route mode
 # overrides (drift auto-demotes) and per-path defaults (dashboard kill-switches)
@@ -42,6 +55,47 @@ storage:
 # Drift auto-demotes converge safely (all nodes demote to the same value).
 control_plane:
   durable: false
+
+# Security & compliance (M18). All four features are DEFAULT OFF and preserve
+# tenant isolation + the single static binary. Isolation note: encryption seals
+# only VALUES (keys stay plaintext digests so purge prefixes and determinism
+# hold); redaction is deterministic so two PII-only-different requests still share
+# a stable key; purge is tenant-first and verifies the exact tenant, never
+# crossing tenants.
+security:
+  encryption:
+    # AES-256-GCM at rest over the durable tier (bbolt / shared Redis). L1 (RAM)
+    # stays plaintext. ENABLING THIS INVALIDATES A PRE-EXISTING PLAINTEXT DB — old
+    # values read as clean misses and re-populate sealed; point l2.path at a fresh
+    # file. Set exactly one of key / key_file (64 hex chars or base64 = 32 bytes;
+    # never logged). See OPERATIONS.md.
+    enabled: false
+    # key: "<64-hex-or-base64>"
+    # key_file: ./secrets/cache.key
+  redaction:
+    # Deterministic PII scrubbing at the Store boundary: the request is scrubbed
+    # before keying and the response is stored as a scrubbed copy (the client still
+    # gets the true upstream bytes on a miss; a HIT serves the scrubbed copy). LOSSY
+    # — it changes the keyspace (PII-distinct requests collide). Off by default.
+    enabled: false
+    emails: true
+    phones: true
+    credit_cards: true
+    ips: true
+    # patterns: ["\\bSSN-\\d{9}\\b"]   # extra custom regexes
+    placeholder: "[REDACTED]"
+
+# Token-gated operations API (M18, default off). Mounted at /admin ONLY when
+# enabled AND token is non-empty (fail closed). purge gates the /admin/purge
+# routes; key mint/revoke is available only in auth.mode=proxy_keys.
+#   POST   /admin/purge  {tenant} | {tenant,provider,model} | {key}
+#   POST   /admin/keys   {key,tenant,upstream_key,quota_per_min}
+#   DELETE /admin/keys   {key}
+# Auth: Authorization: Bearer <token> | X-Dashboard-Token | ?token= (constant-time).
+admin:
+  enabled: false
+  token: ""
+  purge: false
 
 embedder:
   # provider: bag (default) is the dependency-free lexical baseline (token

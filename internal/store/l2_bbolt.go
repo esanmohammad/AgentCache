@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 )
+
+var _ Scanner = (*Bbolt)(nil)
 
 // bboltBucket is the single bucket all cache entries live in.
 var bboltBucket = []byte("cache")
@@ -119,6 +122,43 @@ func (b *Bbolt) Set(ctx context.Context, key string, val []byte, ttl time.Durati
 		return bkt.Put([]byte(key), buf)
 	}); err != nil {
 		return fmt.Errorf("store: bbolt set %q: %w", key, err)
+	}
+	return nil
+}
+
+// Scan calls fn for every key with the given prefix, in byte-sorted order, using
+// a bbolt cursor Seek (O(matches), not a full-bucket scan). It collects matching
+// keys under the read transaction and invokes fn AFTER the transaction closes, so
+// fn may safely call back into the store (e.g. Del) without a nested-transaction
+// deadlock. Expiry is not evaluated here — purge wants every key for the prefix,
+// expired or not. Returns ErrScanUnsupported's siblings as plain errors from fn.
+func (b *Bbolt) Scan(ctx context.Context, prefix string, fn func(key string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var keys []string
+	err := b.db.View(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(bboltBucket)
+		if bkt == nil {
+			return nil
+		}
+		c := bkt.Cursor()
+		p := []byte(prefix)
+		for k, _ := c.Seek(p); k != nil && bytes.HasPrefix(k, p); k, _ = c.Next() {
+			keys = append(keys, string(k)) // copy out (k is tx-scoped)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("store: bbolt scan %q: %w", prefix, err)
+	}
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(k); err != nil {
+			return err
+		}
 	}
 	return nil
 }

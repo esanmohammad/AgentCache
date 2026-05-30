@@ -215,7 +215,9 @@ func (h *Handler) handleStream(
 	// stream from the canonical form via EncodeStream, so the original wire chunks
 	// need not be retained.
 	if cacheable && p != nil && dec.Mode != cache.ModeOff {
-		if serr := p.Store(r.Context(), req, cr); serr != nil {
+		// Store a redaction-scrubbed copy (M18); the client already got the true live
+		// stream via the tee above. storeView is the identity when redaction is off.
+		if serr := p.Store(r.Context(), req, h.storeView(cr)); serr != nil {
 			h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
 		}
 	}

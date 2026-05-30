@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -14,6 +15,23 @@ type KV interface {
 	Set(ctx context.Context, key string, val []byte, ttl time.Duration) error
 	Del(ctx context.Context, key string) error
 }
+
+// Scanner is an OPTIONAL capability some KV backends provide: enumerate keys
+// sharing a prefix. It is deliberately NOT part of KV (ristretto/L1 cannot
+// enumerate cheaply, and most call sites never need it). The purge/admin path
+// (M18) uses it to find a tenant's keys for a tenant-scoped invalidation; callers
+// type-assert for it and fall back to ErrScanUnsupported when absent.
+//
+// fn is called once per matching key in unspecified order; returning a non-nil
+// error stops the scan and is propagated. Implementations must not hold an
+// exclusive store lock across fn (so fn may call back into the store, e.g. Del).
+type Scanner interface {
+	Scan(ctx context.Context, prefix string, fn func(key string) error) error
+}
+
+// ErrScanUnsupported is returned when a Scan is requested of a KV that does not
+// implement Scanner (e.g. the in-memory L1 alone).
+var ErrScanUnsupported = errors.New("store: scan not supported by this backend")
 
 // Hit is a vector search result.
 type Hit struct {

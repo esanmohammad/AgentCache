@@ -195,3 +195,34 @@ func TestSemantic_RefuseLiveServeVetoesHitButShadowObserves(t *testing.T) {
 		t.Errorf("LookupScored must still find the candidate under the veto: had=%v score=%v", had, score)
 	}
 }
+
+// TestSemantic_PurgeNamespacePrefix: dropping a tenant's namespace prefix removes
+// its in-process vectors so a subsequent lookup misses, while another tenant's
+// namespace is untouched (M18 purge).
+func TestSemantic_PurgeNamespacePrefix(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	text := "rotate my api credentials safely"
+	if err := p.Store(ctx, req("acme", "gpt-4o", text), resp("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Store(ctx, req("globex", "gpt-4o", text), resp("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, _ := p.Lookup(ctx, req("acme", "gpt-4o", text)); !hit {
+		t.Fatal("precondition: acme should hit before purge")
+	}
+
+	// nsKey is "{len}:{tenant}..."; a tenant prefix is the length-prefixed form.
+	n := p.PurgeNamespacePrefix(fmt.Sprintf("%d:%s", len("acme"), "acme"))
+	if n < 1 {
+		t.Errorf("expected to purge >=1 acme namespace, got %d", n)
+	}
+	if _, hit, _ := p.Lookup(ctx, req("acme", "gpt-4o", text)); hit {
+		t.Error("acme served from cache after its namespace was purged")
+	}
+	// globex is untouched.
+	if _, hit, _ := p.Lookup(ctx, req("globex", "gpt-4o", text)); !hit {
+		t.Error("globex wrongly purged (isolation)")
+	}
+}

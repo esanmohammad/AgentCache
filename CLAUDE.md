@@ -175,7 +175,15 @@ mutators persist+broadcast via the `cache.ControlPlane` seam; `internal/controlp
 persists the whole registry snapshot under `acmode:state` and replays peers' deltas
 via `ApplyRemote` (local-only, no echo); `Hydrate` overlays persisted state on the
 config-seeded defaults so a drift demotion / kill-switch survives restart and, with
-`storage.redis.distributed`, propagates cluster-wide; `control_plane.durable`).
+`storage.redis.distributed`, propagates cluster-wide; `control_plane.durable`), M18
+(security & compliance, all default-off: AES-256-GCM encryption-at-rest as a
+transparent KV wrapper over the durable tier — `store.Encrypted`, undecryptable =
+clean miss; deterministic PII redaction at the Store boundary — `redact`, scrub
+before keying + store-only copy so the client still gets true bytes, consistent on
+both sides of the drift compare (M22.10); token-gated `/admin` purge + key API —
+`store.KVPurger` + `store.Scanner`, tenant-first prefixes verified by `tenantOfKey`,
+NEVER crosses tenants; in-binary TLS/mTLS + Redis password/TLS/DB; serve-side
+bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
 
 **Known roadmap gaps (what the docs must NOT overstate):**
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
@@ -204,11 +212,11 @@ config-seeded defaults so a drift demotion / kill-switch survives restart and, w
   serve veto (`semantic.Path.SetRefuseLiveServe`, the M22.6 serve-time gate) now
   refuses live semantic on the bag baseline regardless of any mode flip — so a
   hydrated/broadcast live-semantic override can NOT re-enable unsafe serving.
-- Not yet built: encryption-at-rest / PII
-  redaction / purge API / in-binary TLS (M18), tracing/audit (M19),
+- Not yet built: request-correlation / OTel tracing / control-plane audit log (M19),
   quota+sampling-budget hardening (M20), benchmark credibility (M21), explicit
-  Gemini `cachedContent` (M16 follow-on). See PLAN_V2 §6 for cross-cutting backstops
-  (CI deps-purity, cache-format versioning, etc.).
+  Gemini `cachedContent` (M16 follow-on), and the durable cluster-CONSENSUS layer
+  the M17 best-effort propagation lacks. See PLAN_V2 §6 for cross-cutting backstops
+  (CI deps-purity, cache-format versioning, pattern5 tests, vector cap/LRU, etc.).
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a

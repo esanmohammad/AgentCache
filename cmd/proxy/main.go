@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"agentcache/internal/admin"
 	"agentcache/internal/auth"
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
@@ -32,6 +35,7 @@ import (
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/proxy"
+	"agentcache/internal/redact"
 	"agentcache/internal/shadow"
 	"agentcache/internal/store"
 )
@@ -94,15 +98,46 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	var l2 *store.Bbolt
 	var ready func(context.Context) error
 
+	// Encryption-at-rest (M18, default off): seal the DURABLE tier (bbolt / shared
+	// Redis) with AES-256-GCM. L1 (RAM) stays plaintext — encryption protects data
+	// at rest, and sealing in-memory would only burn CPU. The key is loaded once and
+	// never logged. sealDurable wraps a durable KV, or returns it unchanged when off.
+	var encKey []byte
+	if cfg.Security.Encryption.Enabled {
+		encKey, err = store.LoadEncryptionKey(cfg.Security.Encryption.Key, cfg.Security.Encryption.KeyFile)
+		if err != nil {
+			cancelDist()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("encryption: %w", err)
+		}
+	}
+	sealDurable := func(inner store.KV) (store.KV, error) {
+		if encKey == nil {
+			return inner, nil
+		}
+		return store.NewEncrypted(inner, encKey)
+	}
+
 	if cfg.Storage.Redis.Distributed && cfg.Storage.Redis.Addr != "" {
-		rkv, err = store.NewRedis(cfg.Storage.Redis.Addr)
+		var redisTLS *tls.Config
+		if cfg.Storage.Redis.TLS {
+			redisTLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		rkv, err = store.NewRedisWithOptions(cfg.Storage.Redis.Addr, cfg.Storage.Redis.Password, cfg.Storage.Redis.DB, redisTLS)
 		if err != nil {
 			cancelDist()
 			l1.Close()
 			return nil, nil, nil, fmt.Errorf("init redis L2: %w", err)
 		}
 		bus = store.NewRedisBus(rkv.Client())
-		dist := store.NewDistributed(l1, rkv, bus)
+		sharedL2, serr := sealDurable(rkv)
+		if serr != nil {
+			cancelDist()
+			_ = rkv.Close()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("encrypt redis L2: %w", serr)
+		}
+		dist := store.NewDistributed(l1, sharedL2, bus)
 		dist.SetInvalidateOnOverwrite(cfg.Storage.Redis.InvalidateOnOverwrite)
 		if lerr := dist.Listen(ctx); lerr != nil {
 			cancelDist()
@@ -114,7 +149,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		kv = dist
 		rc := rkv
 		ready = func(c context.Context) error { return rc.Client().Ping(c).Err() }
-		log.Info("distributed mode", "redis", cfg.Storage.Redis.Addr)
+		log.Info("distributed mode", "redis", cfg.Storage.Redis.Addr, "tls", cfg.Storage.Redis.TLS)
 	} else {
 		l2b, oerr := store.OpenBbolt(cfg.Storage.L2.Path)
 		if oerr != nil {
@@ -123,11 +158,22 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 			return nil, nil, nil, fmt.Errorf("init L2: %w", oerr)
 		}
 		l2 = l2b
-		kv = store.NewTiered(l1, l2)
+		sealedL2, serr := sealDurable(l2)
+		if serr != nil {
+			cancelDist()
+			_ = l2.Close()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("encrypt L2: %w", serr)
+		}
+		kv = store.NewTiered(l1, sealedL2)
 		bdb := l2
 		// A Get on a missing key returns ok=false,err=nil, so a nil error means the
-		// DB file is open and reachable.
+		// DB file is open and reachable. The probe uses the RAW bbolt (the "_readyz"
+		// key is never an encrypted value), so it works regardless of encryption.
 		ready = func(c context.Context) error { _, _, e := bdb.Get(c, "_readyz"); return e }
+	}
+	if encKey != nil {
+		log.Info("encryption-at-rest enabled (AES-256-GCM, durable tier)")
 	}
 
 	// shutdown releases resources in reverse construction order: stop pub/sub
@@ -165,9 +211,10 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		Normalize: cfg.Embedder.Normalize,
 	})
 	if eerr != nil {
-		// A misconfigured embedder must not boot a silently-broken cache.
-		cancelDist()
-		l1.Close()
+		// A misconfigured embedder must not boot a silently-broken cache. shutdown()
+		// is defined above and closes the durable tier + bus + L1 (each nil-guarded),
+		// so use it rather than a partial unwind that would leak l2/rkv/bus.
+		shutdown()
 		return nil, nil, nil, fmt.Errorf("init embedder: %w", eerr)
 	}
 	// Size the vector index from the embedder's TRUE dim, not the config, so a
@@ -395,6 +442,21 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 			cfg.Validity.RejectEmptyContent, cfg.Validity.RejectTruncated,
 			cfg.Validity.RejectSafety, cfg.Validity.RejectSoftError))
 	}
+	// PII redaction (M18, default off): scrub the request before keying and store a
+	// scrubbed response copy, so the cache never persists PII. Lossy + deterministic;
+	// the client still gets the true upstream bytes on a miss.
+	if cfg.Security.Redaction.Enabled {
+		red, rerr := redact.New(
+			cfg.Security.Redaction.Emails, cfg.Security.Redaction.Phones,
+			cfg.Security.Redaction.CreditCards, cfg.Security.Redaction.IPs,
+			cfg.Security.Redaction.Patterns, cfg.Security.Redaction.Placeholder)
+		if rerr != nil {
+			shutdown() // releases the durable tier + bus + L1 (each nil-guarded)
+			return nil, nil, nil, fmt.Errorf("redaction: %w", rerr)
+		}
+		h.SetRedactor(red)
+		log.Info("PII redaction enabled (scrub-before-key, store-only copy)")
+	}
 
 	// Dashboard stats collector (PLAN.md §13): in-memory hit-rate/$-saved aggregate.
 	stats := dashboard.NewStats(200)
@@ -461,6 +523,31 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		}
 	}
 
+	// Admin operations API (M18): tenant-scoped purge + runtime proxy-key
+	// management, mounted ONLY when admin.enabled && admin.token != "" (fail closed).
+	if cfg.Admin.Enabled {
+		switch {
+		case cfg.Admin.Token == "":
+			log.Warn("admin.enabled but no token set; admin API NOT mounted (fail closed)")
+		default:
+			var purger admin.Purger
+			if cfg.Admin.Purge {
+				var semHook store.SemanticPurgeHook
+				if sp, ok := semanticPath.(*semantic.Path); ok {
+					semHook = sp
+				}
+				purger = store.NewKVPurger(kv, semHook)
+			}
+			var km admin.KeyManager
+			if keyAdmin != nil {
+				km = keyAdmin
+			}
+			as := admin.New(purger, km, dashboard.TokenAuthorizer(cfg.Admin.Token), log)
+			r.Handle("/admin/*", http.StripPrefix("/admin", as.Handler()))
+			log.Info("admin API mounted", "path", "/admin", "purge", cfg.Admin.Purge, "keys", km != nil)
+		}
+	}
+
 	log.Info("agentcache configured",
 		"addr", cfg.Server.Addr,
 		"l2", cfg.Storage.L2.Path,
@@ -484,6 +571,36 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		ReadTimeout:       cfg.Server.ReadTimeout.D(),
 		IdleTimeout:       cfg.Server.IdleTimeout.D(),
 	}
+	// TLS requires a cert + key. Fail FAST at boot (consistent with the client-CA
+	// check below) rather than only at ListenAndServeTLS time.
+	if cfg.Server.TLS.Enabled && (cfg.Server.TLS.CertFile == "" || cfg.Server.TLS.KeyFile == "") {
+		shutdown()
+		return nil, nil, nil, fmt.Errorf("tls: enabled but cert_file/key_file is empty")
+	}
+	// mTLS (M18): a client-CA file turns on RequireAndVerifyClientCert, so only
+	// clients presenting a cert signed by that CA may connect. Loaded at boot so a
+	// bad CA file fails fast. Plain TLS (no client CA) needs no TLSConfig here — the
+	// cert/key are passed to ListenAndServeTLS in run().
+	if cfg.Server.TLS.Enabled && cfg.Server.TLS.ClientCAFile != "" {
+		caPEM, rerr := os.ReadFile(cfg.Server.TLS.ClientCAFile)
+		if rerr != nil {
+			shutdown()
+			return nil, nil, nil, fmt.Errorf("tls: read client CA: %w", rerr)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			shutdown()
+			return nil, nil, nil, fmt.Errorf("tls: client CA %q contained no usable certificates", cfg.Server.TLS.ClientCAFile)
+		}
+		srv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ClientCAs:  pool,
+			ClientAuth: tls.RequireAndVerifyClientCert,
+		}
+		log.Info("mTLS enabled (client certificate required)")
+	} else if cfg.Server.TLS.Enabled {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	return srv, ready, shutdown, nil
 }
 
@@ -494,9 +611,17 @@ func run(srv *http.Server, shutdown func(), cfg config.Config, log *slog.Logger)
 	defer stop()
 
 	errCh := make(chan error, 1)
+	// TLS (M18): serve HTTPS when configured, else plain HTTP (the default). The cert
+	// and key are read by ListenAndServeTLS; mTLS (client-cert verification) is set
+	// via srv.TLSConfig in buildServer.
+	serve := srv.ListenAndServe
+	if cfg.Server.TLS.Enabled {
+		cert, key := cfg.Server.TLS.CertFile, cfg.Server.TLS.KeyFile
+		serve = func() error { return srv.ListenAndServeTLS(cert, key) }
+	}
 	go func() {
-		log.Info("agentcache listening", "addr", cfg.Server.Addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Info("agentcache listening", "addr", cfg.Server.Addr, "tls", cfg.Server.TLS.Enabled)
+		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()

@@ -25,6 +25,12 @@ var ErrUnknownKey = errors.New("auth: unknown proxy key")
 // client credential.
 var ErrNoUpstreamKey = errors.New("auth: proxy key record has no upstream key")
 
+// ErrTenantHasColon rejects a tenant id containing the cache-key separator ':'.
+// A colon-bearing tenant would break tenant-prefix purge isolation on the
+// colon-joined tool lane (see store.tenantOfKey). Passthrough tenants are hex, so
+// this only constrains operator-minted proxy-key tenants.
+var ErrTenantHasColon = errors.New("auth: tenant must not contain ':'")
+
 // Record is what a minted proxy key maps to (PLAN.md §12). A proxy key is issued
 // by the operator (or the dashboard) and handed to a tenant; the proxy resolves
 // it to the tenant's cache partition, the real upstream provider credential to
@@ -89,6 +95,16 @@ func (s *KeyStore) Put(ctx context.Context, proxyKey string, rec Record) error {
 	// the client's proxy key being forwarded upstream. Reject it at mint time.
 	if rec.UpstreamKey == "" {
 		return ErrNoUpstreamKey
+	}
+	// The tenant must not contain ':' — it is the cache-key separator. The tool-lane
+	// storage key joins the tenant by a bare colon ({tenant}:tool:...), so a
+	// colon-bearing tenant would make a tenant-prefix purge scan mis-attribute
+	// another tenant's keys (the length-prefixed semantic/failure lanes are immune,
+	// but the tool lane is not). Rejecting ':' at mint time keeps the first-colon
+	// segment an injective tenant identity. Passthrough tenants are hex and never
+	// contain ':'. See store.tenantOfKey / KVPurger.
+	if strings.Contains(rec.Tenant, ":") {
+		return ErrTenantHasColon
 	}
 	b, err := json.Marshal(rec)
 	if err != nil {

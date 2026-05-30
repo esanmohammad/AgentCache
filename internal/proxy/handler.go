@@ -30,6 +30,7 @@ import (
 	"agentcache/internal/dashboard"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
+	"agentcache/internal/redact"
 	"agentcache/internal/shadow"
 )
 
@@ -70,6 +71,12 @@ type Handler struct {
 	// detection-only/no injection). It never serves from cache and never affects
 	// the cache key.
 	prefix *prefix.Detector
+	// redactor, when set, scrubs PII from the request BEFORE keying and from a
+	// store-only copy of the response (M18). nil = off (default). The client still
+	// receives the true upstream bytes; only the cache key and the stored copy are
+	// scrubbed. Redaction is applied consistently to both sides of every shadow/
+	// drift comparison (M22.10) so it cannot bias the divergence measurement.
+	redactor redact.Redactor
 }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
@@ -192,6 +199,12 @@ func (h *Handler) SetCacheGate(g *validity.Gate) { h.gate = g }
 // CONTRACT: wiring-time only — call once before serving (h.prefix is then read
 // lock-free per request, like the other Set* setters).
 func (h *Handler) SetPrefixDetector(d *prefix.Detector) { h.prefix = d }
+
+// SetRedactor installs the PII redactor (M18). With it set, the request is
+// scrubbed before keying and the response is stored as a scrubbed copy, so the
+// cache never persists PII; the client still gets the true upstream bytes on a
+// miss. nil (the default) disables redaction. Wiring-time only.
+func (h *Handler) SetRedactor(r redact.Redactor) { h.redactor = r }
 
 // prefixAPIKey returns a non-reversible 16-hex-char fingerprint of a client
 // credential, used to sub-partition the prefix detector per caller WITHOUT ever
@@ -378,6 +391,12 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			// proxy re-frames per the requesting client's transport (EncodeResponse for
 			// unary, EncodeStream for SSE).
 			req.Params.Stream = true
+			// Redaction (M18): scrub before the stream lane keys/stores. The upstream
+			// fetch uses ur (the original snapshot), so the provider still gets the true
+			// request; streams do no prefix injection, so there is no ur.body to protect.
+			if h.redactor != nil {
+				h.redactor.ScrubRequest(req)
+			}
 			h.handleStream(w, r, ad, req, ur, dec, p, route, start, provLabel)
 			return
 		}
@@ -415,6 +434,15 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 					}
 				}
 			}
+		}
+
+		// PII redaction (M18): scrub the request HERE — after prefix injection has
+		// captured the true outbound body into ur.body (so the upstream still gets the
+		// real request), but BEFORE any keying below — so the cache key reflects the
+		// scrubbed form and two requests differing only in PII share an entry. Mutates
+		// req in place; ur.body is untouched.
+		if h.redactor != nil {
+			h.redactor.ScrubRequest(req)
 		}
 
 		// Live hit?
@@ -555,7 +583,11 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			if sc, ok := p.(cache.Scored); ok {
 				cand, sim, had, lerr := sc.LookupScored(r.Context(), req)
 				if lerr == nil {
-					h.shadow.RecordDivergence(route, hash, cand, sim, had, resp, upstreamLatency)
+					// M22.10: the candidate came from the cache (a scrubbed copy under
+					// redaction); compare it against a SCRUBBED view of the fresh upstream
+					// response so redaction is consistent on both sides and cannot inflate
+					// the measured divergence.
+					h.shadow.RecordDivergence(route, hash, cand, sim, had, h.storeView(resp), upstreamLatency)
 				}
 			}
 		}
@@ -571,7 +603,9 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		// build its corpus before being promoted to live). Serving is still
 		// gated to live mode by the lookup block above.
 		if cacheable && p != nil && dec.Mode != cache.ModeOff {
-			if serr := p.Store(r.Context(), req, resp); serr != nil {
+			// Store a redaction-scrubbed COPY (M18) — never the bytes we return to the
+			// client. storeView is the identity when redaction is off.
+			if serr := p.Store(r.Context(), req, h.storeView(resp)); serr != nil {
 				h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
 			}
 		}
@@ -602,7 +636,21 @@ func (h *Handler) driftSample(route shadow.Route, hash string, served *provider.
 	}
 	// Similarity is not used by drift detection (it watches match-rate); a live
 	// hit already cleared the serve threshold, so record it as fully confident.
-	h.shadow.ObserveLiveSample(route, hash, served, 1.0, real, time.Since(fetchStart))
+	// M22.10: `served` came from the cache (scrubbed under redaction), so compare it
+	// against a scrubbed view of the fresh upstream response — consistent redaction
+	// on both sides, never a biased divergence.
+	h.shadow.ObserveLiveSample(route, hash, served, 1.0, h.storeView(real), time.Since(fetchStart))
+}
+
+// storeView returns the response as it is persisted to / compared against the
+// cache: a redaction-scrubbed copy when a redactor is set, else resp unchanged.
+// It is the single place the "cache holds the scrubbed view" rule is applied, so
+// Store and every shadow/drift comparison stay consistent (M18/M22.10).
+func (h *Handler) storeView(resp *provider.CanonicalResponse) *provider.CanonicalResponse {
+	if h.redactor == nil {
+		return resp
+	}
+	return h.redactor.ScrubResponse(resp)
 }
 
 // isScored reports whether p exposes a retrieval score (approximate lane).

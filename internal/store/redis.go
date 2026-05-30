@@ -2,12 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+var _ Scanner = (*Redis)(nil)
 
 // Redis is a byte KV backed by a Redis server (go-redis v9). It implements [KV]
 // and is the shared L2 tier in distributed deployments (PLAN.md §8): every proxy
@@ -30,6 +34,26 @@ var _ KV = (*Redis)(nil)
 // than on the first cache operation.
 func NewRedis(addr string) (*Redis, error) {
 	c := redis.NewClient(&redis.Options{Addr: addr})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Ping(ctx).Err(); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("store: redis ping %q: %w", addr, err)
+	}
+	return &Redis{c: c}, nil
+}
+
+// NewRedisWithOptions dials addr with optional AUTH (password), a logical DB
+// index, and TLS (M18). A nil tlsCfg uses a plaintext connection (the prior
+// behavior). It PINGs to fail fast, exactly like NewRedis. The password is never
+// logged.
+func NewRedisWithOptions(addr, password string, db int, tlsCfg *tls.Config) (*Redis, error) {
+	c := redis.NewClient(&redis.Options{
+		Addr:      addr,
+		Password:  password,
+		DB:        db,
+		TLSConfig: tlsCfg,
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.Ping(ctx).Err(); err != nil {
@@ -81,6 +105,41 @@ func (r *Redis) Del(ctx context.Context, key string) error {
 		return fmt.Errorf("store: redis del %q: %w", key, err)
 	}
 	return nil
+}
+
+// Scan calls fn for every key with the given prefix, using a non-blocking
+// cursor-based SCAN+MATCH (never KEYS, which blocks the server). Glob
+// metacharacters in the prefix are escaped so a tenant id containing one cannot
+// widen or narrow the match. fn is invoked as keys arrive; a non-nil fn error
+// stops the scan.
+func (r *Redis) Scan(ctx context.Context, prefix string, fn func(key string) error) error {
+	match := globEscape(prefix) + "*"
+	var cursor uint64
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		keys, next, err := r.c.Scan(ctx, cursor, match, 256).Result()
+		if err != nil {
+			return fmt.Errorf("store: redis scan %q: %w", prefix, err)
+		}
+		for _, k := range keys {
+			if err := fn(k); err != nil {
+				return err
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			return nil
+		}
+	}
+}
+
+// globEscape backslash-escapes the Redis glob metacharacters so a key prefix is
+// matched literally (a tenant id is not trusted to be glob-free).
+func globEscape(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`, `^`, `\^`)
+	return r.Replace(s)
 }
 
 // Close releases the underlying client.

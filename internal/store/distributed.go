@@ -133,7 +133,10 @@ type Distributed struct {
 	invalidateOnOverwrite bool
 }
 
-var _ KV = (*Distributed)(nil)
+var (
+	_ KV      = (*Distributed)(nil)
+	_ Scanner = (*Distributed)(nil)
+)
 
 // NewDistributed composes a local L1 over a shared (Redis) L2 with a coordination
 // bus. Call Listen to begin consuming remote invalidations.
@@ -183,6 +186,13 @@ func (d *Distributed) Del(ctx context.Context, key string) error {
 	// Best-effort: a failed broadcast must not fail the deletion itself.
 	_ = d.bus.Publish(ctx, invalidateChannel, key)
 	return err
+}
+
+// Scan enumerates keys from the shared L2 (via the tiered store), so a purge sees
+// the authoritative cluster-wide key set. The per-key Del that follows broadcasts
+// an invalidation, so a tenant purge on one instance evicts the others' L1 too.
+func (d *Distributed) Scan(ctx context.Context, prefix string, fn func(key string) error) error {
+	return d.tiered.Scan(ctx, prefix, fn)
 }
 
 // Listen begins consuming remote invalidations: when a peer deletes a key, drop

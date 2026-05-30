@@ -430,6 +430,38 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	return nil
 }
 
+// PurgeNamespacePrefix drops every in-process namespace (its vector index, BM25
+// index, and doc metadata) whose key starts with prefix, and clears the matching
+// hydration markers so a later Store re-creates and (in distributed mode)
+// re-hydrates the namespace. It backs the admin purge (M18): the KV purge removes
+// the stored response bodies, and this removes the matching in-memory vectors so a
+// hydrated vector can never resolve to a purged body.
+//
+// nsKey is "{len}:{tenant}{len}:{provider}...", so a tenant prefix is the
+// length-prefixed "{len}:{tenant}" and a route prefix adds provider/model — both
+// unambiguous (the length prefix prevents one tenant/route from matching another).
+// Returns the number of namespaces dropped. Safe for concurrent use.
+func (p *Path) PurgeNamespacePrefix(prefix string) int {
+	p.mu.Lock()
+	n := 0
+	for ns := range p.corpora {
+		if strings.HasPrefix(ns, prefix) {
+			delete(p.corpora, ns)
+			n++
+		}
+	}
+	p.mu.Unlock()
+
+	p.hydMu.Lock()
+	for ns := range p.hydrated {
+		if strings.HasPrefix(ns, prefix) {
+			delete(p.hydrated, ns)
+		}
+	}
+	p.hydMu.Unlock()
+	return n
+}
+
 // corpus returns the namespace's corpus, optionally creating it.
 func (p *Path) corpus(ns string, create bool) *corpus {
 	p.mu.Lock()

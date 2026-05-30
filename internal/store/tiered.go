@@ -40,4 +40,17 @@ func (t *Tiered) Del(ctx context.Context, key string) error {
 	return t.l2.Del(ctx, key)
 }
 
-var _ KV = (*Tiered)(nil)
+// Scan enumerates keys from the durable L2 (the authoritative tier — L1 holds only
+// a bounded subset), forwarding to L2's Scanner if it has one. Purge then deletes
+// each matched key via Del, which clears BOTH tiers.
+func (t *Tiered) Scan(ctx context.Context, prefix string, fn func(key string) error) error {
+	if s, ok := t.l2.(Scanner); ok {
+		return s.Scan(ctx, prefix, fn)
+	}
+	return ErrScanUnsupported
+}
+
+var (
+	_ KV      = (*Tiered)(nil)
+	_ Scanner = (*Tiered)(nil)
+)

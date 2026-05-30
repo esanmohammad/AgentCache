@@ -266,3 +266,19 @@ func TestQuotaLimiter_FixedWindow(t *testing.T) {
 		t.Fatal("quota should reset after the window elapses")
 	}
 }
+
+// TestKeyStore_RejectsColonTenant: a tenant containing the cache-key separator ':'
+// is rejected at mint time, so it can never break the colon-joined tool-lane purge
+// isolation (store.tenantOfKey). Regression for the M18 review finding.
+func TestKeyStore_RejectsColonTenant(t *testing.T) {
+	ctx := context.Background()
+	ks := NewKeyStore(newMemKV())
+	err := ks.Put(ctx, "pxk-1", Record{Tenant: "acme:evil", UpstreamKey: "sk-real"})
+	if err == nil {
+		t.Fatal("Put must reject a tenant containing ':'")
+	}
+	// A colon-free tenant is accepted.
+	if err := ks.Put(ctx, "pxk-2", Record{Tenant: "acme", UpstreamKey: "sk-real"}); err != nil {
+		t.Errorf("colon-free tenant must be accepted: %v", err)
+	}
+}
