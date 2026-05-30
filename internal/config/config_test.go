@@ -19,6 +19,26 @@ func TestDefaultIsRunnable(t *testing.T) {
 	if c.Routes.Tool.TTL.D() != 5*time.Minute {
 		t.Errorf("tool ttl = %v, want 5m", c.Routes.Tool.TTL.D())
 	}
+	// M11 server-hardening defaults: safe/off where it matters, no WriteTimeout
+	// field at all (a global write deadline would truncate SSE).
+	if c.Server.MaxBodyBytes != 32<<20 {
+		t.Errorf("max_body_bytes = %d, want %d", c.Server.MaxBodyBytes, 32<<20)
+	}
+	if c.Server.MaxInFlight != 0 {
+		t.Errorf("max_in_flight = %d, want 0 (unlimited)", c.Server.MaxInFlight)
+	}
+	if c.Server.MaxUpstreamConcurrency != 0 {
+		t.Errorf("max_upstream_concurrency = %d, want 0 (unlimited)", c.Server.MaxUpstreamConcurrency)
+	}
+	if c.Server.IdleTimeout.D() != 120*time.Second {
+		t.Errorf("idle_timeout = %v, want 120s", c.Server.IdleTimeout.D())
+	}
+	if c.Server.ShutdownGrace.D() != 25*time.Second {
+		t.Errorf("shutdown_grace = %v, want 25s", c.Server.ShutdownGrace.D())
+	}
+	if c.Server.StreamWriteTimeout.D() != 0 {
+		t.Errorf("stream_write_timeout = %v, want 0 (never truncate SSE)", c.Server.StreamWriteTimeout.D())
+	}
 }
 
 // TestLoadExampleConfig parses the shipped configs/agentcache.yaml. It guards
@@ -46,5 +66,11 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 	if !c.Routes.Semantic.Hybrid.BM25 || !c.Routes.Semantic.Hybrid.RRF {
 		t.Errorf("semantic hybrid = %+v, want bm25+rrf enabled", c.Routes.Semantic.Hybrid)
+	}
+	if c.Server.ReadHeaderTimeout.D() != 10*time.Second {
+		t.Errorf("server read_header_timeout = %v, want 10s", c.Server.ReadHeaderTimeout.D())
+	}
+	if c.Server.MaxBodyBytes != 33554432 {
+		t.Errorf("server max_body_bytes = %d, want 33554432", c.Server.MaxBodyBytes)
 	}
 }

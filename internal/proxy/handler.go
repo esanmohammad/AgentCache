@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -45,6 +46,16 @@ type Handler struct {
 	stats   *dashboard.Stats       // dashboard aggregator; nil = no dashboard stats
 	cost    *cost.Engine           // cost engine for $-saved; nil = no $ estimate
 	client  *http.Client
+	// maxBody caps the request body via http.MaxBytesReader (0 = no cap).
+	maxBody int64
+	// streamWrite, when > 0, sets a per-chunk write deadline on SSE replays/forwards
+	// (0 = none, the safe default — a global WriteTimeout would truncate streams).
+	streamWrite time.Duration
+	// inFlightSem bounds concurrently-handled provider requests (nil = unlimited).
+	// Health/metrics routes are registered outside the Handler, so they bypass it.
+	inFlightSem chan struct{}
+	// upstreamSem bounds concurrent upstream round-trips (nil = unlimited).
+	upstreamSem chan struct{}
 }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
@@ -95,6 +106,61 @@ func (h *Handler) SetAuth(a auth.Authenticator, q *auth.QuotaLimiter) {
 func (h *Handler) EnableFailureCache(fc *shadow.FailureCache, cb *shadow.CircuitBreaker) {
 	h.failure = fc
 	h.breaker = cb
+}
+
+// SetLimits installs the request-body cap (bytes; 0 = unlimited) and an optional
+// per-stream write deadline (0 = none, the safe SSE default). Wiring-time only.
+func (h *Handler) SetLimits(maxBodyBytes int64, streamWriteTimeout time.Duration) {
+	h.maxBody = maxBodyBytes
+	h.streamWrite = streamWriteTimeout
+}
+
+// SetInFlight installs an in-flight request semaphore (0 = unlimited). When the
+// cap is reached a request is shed with 503 and never served a cached body.
+// Wiring-time only.
+func (h *Handler) SetInFlight(n int) {
+	if n > 0 {
+		h.inFlightSem = make(chan struct{}, n)
+	}
+}
+
+// SetUpstreamConcurrency bounds concurrent upstream round-trips (0 = unlimited).
+// Wiring-time only.
+func (h *Handler) SetUpstreamConcurrency(n int) {
+	if n > 0 {
+		h.upstreamSem = make(chan struct{}, n)
+	}
+}
+
+// acquireUpstream reserves an upstream-concurrency slot, returning a release func
+// the caller must invoke when the round-trip (and, for streams, the body read) is
+// done. When no cap is set it is a no-op. It respects ctx cancellation so a
+// blocked acquire never outlives the request.
+func (h *Handler) acquireUpstream(ctx context.Context) (func(), error) {
+	if h.upstreamSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case h.upstreamSem <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-h.upstreamSem }) }, nil
+	case <-ctx.Done():
+		return func() {}, ctx.Err()
+	}
+}
+
+// releaseOnClose releases an upstream-concurrency slot when the streamed response
+// body is closed, so a stream holds its slot for its whole lifetime (not just the
+// dial). Close is idempotent.
+type releaseOnClose struct {
+	io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (r *releaseOnClose) Close() error {
+	r.once.Do(r.release)
+	return r.ReadCloser.Close()
 }
 
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
@@ -166,8 +232,36 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		start := time.Now()
 		provLabel := string(ad.Name())
 
+		// In-flight limiter (overload protection). Acquired before any work so a
+		// shed request costs nothing; released on return. Non-blocking: over the cap
+		// the request is shed with 503 and NEVER a cached body. handleStream is only
+		// reached from here, so this single gate covers streams too. Health/metrics
+		// routes are registered outside the Handler, so they are never shed.
+		if h.inFlightSem != nil {
+			select {
+			case h.inFlightSem <- struct{}{}:
+				h.metrics.InFlight.Inc()
+				defer func() { <-h.inFlightSem; h.metrics.InFlight.Dec() }()
+			default:
+				h.metrics.RejectedInFlight.Inc()
+				http.Error(w, "server busy", http.StatusServiceUnavailable)
+				h.observe(start, "limit", provLabel, "rejected")
+				return
+			}
+		}
+
+		// Cap the request body before reading it all into memory (OOM guard).
+		if h.maxBody > 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, h.maxBody)
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				h.observe(start, "body", provLabel, "too_large")
+				return
+			}
 			http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -484,6 +578,12 @@ func (h *Handler) forwardAndCopy(w http.ResponseWriter, ctx context.Context, ad 
 		http.Error(w, "upstream build: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	release, aerr := h.acquireUpstream(ctx)
+	if aerr != nil {
+		http.Error(w, "upstream: "+aerr.Error(), http.StatusBadGateway)
+		return
+	}
+	defer release()
 	resp, err := h.client.Do(up)
 	if err != nil {
 		h.metrics.UpstreamErrors.Inc()
@@ -519,6 +619,11 @@ func (h *Handler) doUpstream(ctx context.Context, ad provider.Adapter, ur upstre
 	if err != nil {
 		return 0, nil, "", err
 	}
+	release, aerr := h.acquireUpstream(ctx)
+	if aerr != nil {
+		return 0, nil, "", aerr
+	}
+	defer release()
 	resp, err := h.client.Do(up)
 	if err != nil {
 		return 0, nil, "", err

@@ -26,6 +26,25 @@ type Config struct {
 
 type Server struct {
 	Addr string `yaml:"addr"`
+	// ReadHeaderTimeout / ReadTimeout / IdleTimeout bound the inbound connection
+	// against slow clients (Slowloris) and leaked keep-alives. There is
+	// deliberately NO WriteTimeout: a global write deadline would truncate long
+	// SSE streams (the streaming feature). Per-stream deadlines are opt-in via
+	// StreamWriteTimeout (0 = none).
+	ReadHeaderTimeout  Duration `yaml:"read_header_timeout,omitempty"`
+	ReadTimeout        Duration `yaml:"read_timeout,omitempty"`
+	IdleTimeout        Duration `yaml:"idle_timeout,omitempty"`
+	ShutdownGrace      Duration `yaml:"shutdown_grace,omitempty"`
+	StreamWriteTimeout Duration `yaml:"stream_write_timeout,omitempty"`
+	// MaxBodyBytes caps the request body (http.MaxBytesReader); oversized bodies
+	// get 413. 0 disables the cap.
+	MaxBodyBytes int64 `yaml:"max_body_bytes,omitempty"`
+	// MaxInFlight bounds concurrently-handled provider requests; over the cap the
+	// request is shed with 503 (never a cached body). 0 = unlimited. Health and
+	// metrics endpoints are never subject to this.
+	MaxInFlight int `yaml:"max_in_flight,omitempty"`
+	// MaxUpstreamConcurrency bounds concurrent upstream round-trips. 0 = unlimited.
+	MaxUpstreamConcurrency int `yaml:"max_upstream_concurrency,omitempty"`
 }
 
 type Storage struct {
@@ -205,7 +224,17 @@ type Dashboard struct {
 // Default returns a runnable single-binary configuration (PLAN.md §16 defaults).
 func Default() Config {
 	return Config{
-		Server:   Server{Addr: ":8080"},
+		Server: Server{
+			Addr:                   ":8080",
+			ReadHeaderTimeout:      Duration(10 * time.Second),
+			ReadTimeout:            Duration(60 * time.Second),
+			IdleTimeout:            Duration(120 * time.Second),
+			ShutdownGrace:          Duration(25 * time.Second),
+			StreamWriteTimeout:     0, // none — never truncate SSE
+			MaxBodyBytes:           32 << 20,
+			MaxInFlight:            0, // unlimited
+			MaxUpstreamConcurrency: 0, // unlimited
+		},
 		Storage:  Storage{L2: L2{Driver: "bbolt", Path: "./agentcache.db"}, Redis: Redis{Distributed: false}},
 		Embedder: Embedder{Model: "all-MiniLM-L6-v2", Path: "./models/minilm.onnx", Dim: 384},
 		Cost:     Cost{PricesPath: "./model_prices.json", Refresh: Duration(24 * time.Hour)},

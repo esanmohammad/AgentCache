@@ -3,6 +3,17 @@
 # in config.Default(). Durations accept Go duration strings (e.g. 5m, 1h, 24h).
 server:
   addr: ":8080"
+  # Production hardening (M11). There is deliberately NO write_timeout: a global
+  # write deadline would truncate long SSE streams. Slow-client protection comes
+  # from the header/read/idle timeouts; per-stream deadlines are opt-in below.
+  read_header_timeout: 10s
+  read_timeout: 60s # bounds reading headers+body; large enough for any unary request
+  idle_timeout: 120s
+  shutdown_grace: 25s # max drain time on SIGTERM before forced close
+  stream_write_timeout: 0s # 0 = no per-chunk SSE deadline (never truncate a healthy stream)
+  max_body_bytes: 33554432 # 32 MiB request-body cap; oversized -> 413. 0 disables.
+  max_in_flight: 0 # global in-flight cap; over the cap -> 503. 0 = unlimited.
+  max_upstream_concurrency: 0 # cap on concurrent upstream round-trips. 0 = unlimited.
 
 storage:
   l2:

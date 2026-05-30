@@ -43,6 +43,10 @@ type Metrics struct {
 	// ShadowDivergence counts shadow-mode lookups whose cached answer diverged
 	// from the live upstream response.
 	ShadowDivergence prometheus.Counter
+	// InFlight is the number of provider requests currently being handled.
+	InFlight prometheus.Gauge
+	// RejectedInFlight counts requests shed by the in-flight concurrency limiter.
+	RejectedInFlight prometheus.Counter
 
 	reg *prometheus.Registry
 }
@@ -91,6 +95,14 @@ func NewMetrics() *Metrics {
 			Name: "shadow_divergence_total",
 			Help: "Total shadow-mode lookups whose cached answer diverged from upstream.",
 		}),
+		InFlight: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "in_flight_requests",
+			Help: "Provider requests currently being handled.",
+		}),
+		RejectedInFlight: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "rejected_in_flight_total",
+			Help: "Requests shed by the in-flight concurrency limiter.",
+		}),
 		reg: reg,
 	}
 
@@ -103,6 +115,8 @@ func NewMetrics() *Metrics {
 		m.Latency,
 		m.UpstreamErrors,
 		m.ShadowDivergence,
+		m.InFlight,
+		m.RejectedInFlight,
 	)
 
 	return m

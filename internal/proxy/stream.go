@@ -41,18 +41,40 @@ const streamContentType = "text/event-stream"
 
 // flushWriter wraps an http.ResponseWriter so each Write is flushed to the
 // client immediately, which is what makes a streamed response actually stream
-// (rather than buffering until the handler returns).
+// (rather than buffering until the handler returns). When d > 0 it resets a
+// per-chunk write deadline before each Write (opt-in StreamWriteTimeout) so a
+// stalled client cannot hold a streaming connection forever — without imposing a
+// global server WriteTimeout that would truncate healthy long streams. d == 0
+// means no deadline (the default). Deadline errors are ignored so a transport
+// that doesn't support deadlines (e.g. httptest) degrades to no-deadline.
 type flushWriter struct {
-	w io.Writer
-	f http.Flusher
+	w  io.Writer
+	f  http.Flusher
+	rc *http.ResponseController
+	d  time.Duration
 }
 
 func (fw *flushWriter) Write(p []byte) (int, error) {
+	if fw.rc != nil && fw.d > 0 {
+		_ = fw.rc.SetWriteDeadline(time.Now().Add(fw.d))
+	}
 	n, err := fw.w.Write(p)
 	if fw.f != nil {
 		fw.f.Flush()
 	}
 	return n, err
+}
+
+// newFlushWriter builds a flushWriter for w, attaching a per-chunk write deadline
+// only when the handler has a positive StreamWriteTimeout configured.
+func (h *Handler) newFlushWriter(w http.ResponseWriter) *flushWriter {
+	flusher, _ := w.(http.Flusher)
+	fw := &flushWriter{w: w, f: flusher}
+	if h.streamWrite > 0 {
+		fw.rc = http.NewResponseController(w)
+		fw.d = h.streamWrite
+	}
+	return fw
 }
 
 // handleStream serves a streaming request through the cache. It mirrors the
@@ -151,7 +173,6 @@ func (h *Handler) handleStream(
 	// the first byte so the client begins receiving the live stream immediately.
 	// The upstream Content-Type is preserved verbatim (charset and all) and
 	// captured on the canonical response so replay-on-hit reproduces it.
-	flusher, _ := w.(http.Flusher)
 	upstreamCT := up.Header.Get("Content-Type")
 	if upstreamCT != "" {
 		w.Header().Set("Content-Type", upstreamCT)
@@ -161,7 +182,7 @@ func (h *Handler) handleStream(
 	w.Header().Set("X-AgentCache", "miss")
 	w.WriteHeader(http.StatusOK)
 
-	fw := &flushWriter{w: w, f: flusher}
+	fw := h.newFlushWriter(w)
 	tee := io.TeeReader(up.Body, fw)
 	cr, derr := ad.DecodeStream(tee, func(provider.Delta) {})
 	// Always forward any bytes the decoder did not itself consume. Some decoders
@@ -209,15 +230,27 @@ func (h *Handler) replayStream(w http.ResponseWriter, ad provider.Adapter, resp 
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-AgentCache", cacheState)
 	w.WriteHeader(http.StatusOK)
-	return ad.EncodeStream(resp, w, provider.PacePolicy{Instant: true})
+	return ad.EncodeStream(resp, h.newFlushWriter(w), provider.PacePolicy{Instant: true})
 }
 
 // openUpstream builds and issues the upstream request, returning the live
-// response so the caller can stream its body. The caller owns Body.Close.
+// response so the caller can stream its body. The caller owns Body.Close. When an
+// upstream-concurrency cap is set, the slot is held for the whole stream lifetime:
+// it is released when the caller closes the response body.
 func (h *Handler) openUpstream(ctx context.Context, ad provider.Adapter, ur upstreamReq) (*http.Response, error) {
 	upReq, err := h.buildUpstream(ctx, ad, ur)
 	if err != nil {
 		return nil, err
 	}
-	return h.client.Do(upReq)
+	release, aerr := h.acquireUpstream(ctx)
+	if aerr != nil {
+		return nil, aerr
+	}
+	resp, err := h.client.Do(upReq)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	resp.Body = &releaseOnClose{ReadCloser: resp.Body, release: release}
+	return resp, nil
 }

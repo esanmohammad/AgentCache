@@ -3,10 +3,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -41,10 +45,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	srv, _, shutdown, err := buildServer(cfg, log)
+	if err != nil {
+		log.Error("build server", "err", err)
+		os.Exit(1)
+	}
+	run(srv, shutdown, cfg, log)
+}
+
+// buildServer wires the entire proxy and returns the configured *http.Server, a
+// readiness probe (pings the live L2), and a shutdown closure that releases every
+// resource in reverse construction order. It is extracted from main so the server
+// lifecycle is testable without flag parsing or signal handling.
+func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(context.Context) error, func(), error) {
 	metrics := obs.NewMetrics()
 
-	// Long-lived context for distributed pub/sub subscriptions (process lifetime).
-	ctx := context.Background()
+	// Cancelable context for distributed pub/sub subscriptions; cancelled first on
+	// shutdown so the Listen goroutines stop before their backends close.
+	ctx, cancelDist := context.WithCancel(context.Background())
 
 	// Storage: L1 ristretto over an L2 that is either local bbolt (single-binary
 	// default) or a shared Redis (opt-in distributed mode, PLAN.md §8). In
@@ -52,33 +70,65 @@ func main() {
 	// hydrates the semantic vector index across instances.
 	l1, err := store.NewRistretto(1 << 28) // ~256MB cost budget
 	if err != nil {
-		log.Error("init L1", "err", err)
-		os.Exit(1)
+		cancelDist()
+		return nil, nil, nil, fmt.Errorf("init L1: %w", err)
 	}
+
 	var kv store.KV
 	var rkv *store.Redis
 	var bus store.Bus
+	var l2 *store.Bbolt
+	var ready func(context.Context) error
+
 	if cfg.Storage.Redis.Distributed && cfg.Storage.Redis.Addr != "" {
 		rkv, err = store.NewRedis(cfg.Storage.Redis.Addr)
 		if err != nil {
-			log.Error("init redis L2", "err", err)
-			os.Exit(1)
+			cancelDist()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("init redis L2: %w", err)
 		}
 		bus = store.NewRedisBus(rkv.Client())
 		dist := store.NewDistributed(l1, rkv, bus)
 		if lerr := dist.Listen(ctx); lerr != nil {
-			log.Error("listen invalidations", "err", lerr)
-			os.Exit(1)
+			cancelDist()
+			_ = bus.Close()
+			_ = rkv.Close()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("listen invalidations: %w", lerr)
 		}
 		kv = dist
+		rc := rkv
+		ready = func(c context.Context) error { return rc.Client().Ping(c).Err() }
 		log.Info("distributed mode", "redis", cfg.Storage.Redis.Addr)
 	} else {
-		l2, oerr := store.OpenBbolt(cfg.Storage.L2.Path)
+		l2b, oerr := store.OpenBbolt(cfg.Storage.L2.Path)
 		if oerr != nil {
-			log.Error("init L2", "err", oerr)
-			os.Exit(1)
+			cancelDist()
+			l1.Close()
+			return nil, nil, nil, fmt.Errorf("init L2: %w", oerr)
 		}
+		l2 = l2b
 		kv = store.NewTiered(l1, l2)
+		bdb := l2
+		// A Get on a missing key returns ok=false,err=nil, so a nil error means the
+		// DB file is open and reachable.
+		ready = func(c context.Context) error { _, _, e := bdb.Get(c, "_readyz"); return e }
+	}
+
+	// shutdown releases resources in reverse construction order: stop pub/sub
+	// first (cancel ctx), then close the bus, Redis, bbolt, and finally L1.
+	shutdown := func() {
+		cancelDist()
+		if bus != nil {
+			_ = bus.Close()
+		}
+		if rkv != nil {
+			_ = rkv.Close()
+		}
+		if l2 != nil {
+			_ = l2.Close()
+		}
+		l1.Close()
 	}
 
 	// Cache paths: exact tool lane (M2) + confidence-gated semantic lane (M4).
@@ -199,11 +249,29 @@ func main() {
 	stats := dashboard.NewStats(200)
 	h.SetObservers(stats, costEngine)
 
+	// Production hardening (M11): request-body cap, per-stream write deadline,
+	// in-flight + upstream concurrency limits. All default to off/unlimited.
+	h.SetLimits(cfg.Server.MaxBodyBytes, cfg.Server.StreamWriteTimeout.D())
+	h.SetInFlight(cfg.Server.MaxInFlight)
+	h.SetUpstreamConcurrency(cfg.Server.MaxUpstreamConcurrency)
+
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	// Liveness, readiness, and metrics are registered directly on the root router
+	// (outside the Handler), so the in-flight limiter never sheds a probe.
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
+		c, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if rerr := ready(c); rerr != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready"))
 	})
 	r.Handle("/metrics", metrics.Handler())
 	h.Mount(r)
@@ -237,7 +305,7 @@ func main() {
 		}
 	}
 
-	log.Info("agentcache listening",
+	log.Info("agentcache configured",
 		"addr", cfg.Server.Addr,
 		"l2", cfg.Storage.L2.Path,
 		"tool_mode", cfg.Routes.Tool.Mode,
@@ -245,10 +313,52 @@ func main() {
 		"semantic_hybrid", cfg.Routes.Semantic.Hybrid.BM25,
 		"drift_bar", cfg.Learning.DriftBar,
 		"live_sample_rate", cfg.Learning.LiveSampleRate,
-		slog.String("version", "m10"),
+		"max_body_bytes", cfg.Server.MaxBodyBytes,
+		"max_in_flight", cfg.Server.MaxInFlight,
+		slog.String("version", "m11"),
 	)
-	if err := http.ListenAndServe(cfg.Server.Addr, r); err != nil {
+
+	// No WriteTimeout on purpose: a global write deadline would truncate long SSE
+	// streams. Slow-client protection comes from ReadHeaderTimeout/IdleTimeout and
+	// the opt-in per-stream StreamWriteTimeout.
+	srv := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           r,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.D(),
+		ReadTimeout:       cfg.Server.ReadTimeout.D(),
+		IdleTimeout:       cfg.Server.IdleTimeout.D(),
+	}
+	return srv, ready, shutdown, nil
+}
+
+// run serves srv until a SIGINT/SIGTERM (or a fatal listen error), then gracefully
+// drains in-flight requests within ShutdownGrace and releases resources.
+func run(srv *http.Server, shutdown func(), cfg config.Config, log *slog.Logger) {
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("agentcache listening", "addr", cfg.Server.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case <-sigCtx.Done():
+		log.Info("signal received; shutting down", "grace", cfg.Server.ShutdownGrace.D())
+	case err := <-errCh:
 		log.Error("server stopped", "err", err)
+		shutdown()
 		os.Exit(1)
 	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownGrace.D())
+	defer cancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		log.Warn("graceful shutdown incomplete", "err", err)
+	}
+	shutdown()
+	log.Info("stopped")
 }
