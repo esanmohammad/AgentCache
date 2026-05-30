@@ -77,7 +77,32 @@ type Handler struct {
 	// scrubbed. Redaction is applied consistently to both sides of every shadow/
 	// drift comparison (M22.10) so it cannot bias the divergence measurement.
 	redactor redact.Redactor
+	// tracer brackets classify/lookup/upstream/store with spans (M19). Never nil:
+	// it defaults to obs.NopTracer() (zero-cost) and is replaced by SetObservability.
+	tracer obs.Tracer
+	// audit records control-plane actions (auth denials here; mode changes / key
+	// mint / purge elsewhere) to slog + an optional sink (M19). nil = off; Record is
+	// nil-safe. It NEVER carries a credential — auth denials log a key fingerprint.
+	audit *obs.AuditLog
+	// forwardReqID, when true, copies the correlation id into an outbound
+	// X-AgentCache-Request-Id header on the upstream request (M19). It NEVER carries
+	// the tenant or any credential. Default off.
+	forwardReqID bool
 }
+
+// SetObservability installs the tracer and audit log (M19). Both are nil-safe: a
+// nil tracer leaves the zero-cost no-op in place, and a nil audit disables
+// auditing (Record no-ops). Wiring-time only.
+func (h *Handler) SetObservability(tracer obs.Tracer, audit *obs.AuditLog) {
+	if tracer != nil {
+		h.tracer = tracer
+	}
+	h.audit = audit
+}
+
+// SetForwardRequestID controls whether the correlation id is forwarded upstream
+// in the X-AgentCache-Request-Id header (M19). Default off. Wiring-time only.
+func (h *Handler) SetForwardRequestID(v bool) { h.forwardReqID = v }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
 // are optional: with neither set, the handler records nothing beyond the base
@@ -217,6 +242,17 @@ func prefixAPIKey(cred string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// keyFingerprint returns a short, non-reversible identifier for a credential,
+// safe to put in an audit record (M19). It is the SHA-256 hex prefix — never any
+// byte of the raw key. An empty credential yields "(none)".
+func keyFingerprint(cred string) string {
+	if cred == "" {
+		return "(none)"
+	}
+	sum := sha256.Sum256([]byte(cred))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
 func New(reg *provider.Registry, cls *classifier.Classifier,
 	paths map[cache.Name]cache.Path, group *coalesce.Group, metrics *obs.Metrics, log *slog.Logger, eng *shadow.Engine) *Handler {
@@ -230,6 +266,7 @@ func New(reg *provider.Registry, cls *classifier.Classifier,
 		shadow:  eng,
 		auth:    auth.PassthroughAuth{},
 		client:  &http.Client{Timeout: 5 * time.Minute},
+		tracer:  obs.NopTracer(),
 	}
 }
 
@@ -257,6 +294,10 @@ type upstreamReq struct {
 	// into the forwarded request (proxy-keys mode). Empty means forward the
 	// client's credential verbatim (passthrough).
 	upstreamKey string
+	// reqID is the request correlation id (M19), captured from the inbound context
+	// so an async drift sample can still forward it. It is forwarded upstream only
+	// when forwardReqID is set; it carries no tenant or credential.
+	reqID string
 }
 
 func snapshotReq(r *http.Request, body []byte) upstreamReq {
@@ -266,6 +307,7 @@ func snapshotReq(r *http.Request, body []byte) upstreamReq {
 		rawQuery: r.URL.RawQuery,
 		header:   r.Header.Clone(),
 		body:     body,
+		reqID:    obs.ReqIDFrom(r.Context()),
 	}
 }
 
@@ -331,11 +373,23 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			if !errors.Is(aerr, auth.ErrNoCredentials) && !errors.Is(aerr, auth.ErrUnknownKey) {
 				status = http.StatusBadGateway // key-store backend failure, not a bad credential
 			}
+			// Audit the denial (M19) with a NON-reversible key fingerprint only — never
+			// the raw credential. Empty credential => "(none)".
+			h.audit.Record(obs.AuditEvent{
+				ReqID:    obs.ReqIDFrom(r.Context()),
+				Actor:    "client",
+				Action:   obs.ActionAuthDenied,
+				Provider: provLabel,
+				Detail:   "key=" + keyFingerprint(auth.CredentialFromRequest(r)) + " reason=" + aerr.Error(),
+			})
 			http.Error(w, "unauthorized", status)
 			h.observe(start, "auth", provLabel, "unauthorized")
 			return
 		}
 		tenant := id.Tenant
+		// Enrich the request-scoped logger with the (opaque, safe-to-log) tenant id
+		// so every downstream log line — non-stream and stream — carries it (M19).
+		r = r.WithContext(obs.WithLogger(r.Context(), obs.LoggerFrom(r.Context()).With("tenant", tenant)))
 		// The client credential is read once: it gates the credential rewrite below
 		// and (fingerprinted) sub-partitions the prefix detector per caller. The raw
 		// value is never stored or logged.
@@ -368,8 +422,12 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			req.Model = m
 		}
 
+		_, clsSpan := h.tracer.StartSpan(r.Context(), "classify")
 		dec := h.cls.Classify(req)
 		p := h.paths[dec.Path]
+		clsSpan.SetAttr("path", string(dec.Path))
+		clsSpan.SetAttr("mode", string(dec.Mode))
+		clsSpan.End()
 		route := shadow.Route{Path: dec.Path, Provider: string(req.Provider), Model: req.Model, Tenant: tenant}
 
 		// Streaming (M8): capture-on-miss / replay-on-hit through the same lane the
@@ -447,7 +505,15 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 
 		// Live hit?
 		if p != nil && dec.Mode == cache.ModeLive {
-			if resp, hit, lerr := p.Lookup(r.Context(), req); lerr == nil && hit {
+			lkCtx, lkSpan := h.tracer.StartSpan(r.Context(), "lookup")
+			resp, hit, lerr := p.Lookup(lkCtx, req)
+			if hit {
+				lkSpan.SetAttr("result", "hit")
+			} else {
+				lkSpan.SetAttr("result", "miss")
+			}
+			lkSpan.End()
+			if lerr == nil && hit {
 				// Replay the original upstream bytes verbatim for a byte-perfect
 				// hit; only re-encode from the canonical form if Raw is absent.
 				out := resp.Raw
@@ -518,8 +584,10 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		// per real upstream call — never once per coalesced caller, which would
 		// over-trip the breaker under concurrent identical load.
 		fetchStart := time.Now()
+		fetchCtx, fetchSpan := h.tracer.StartSpan(r.Context(), "upstream.fetch")
+		fetchSpan.SetAttr("provider", provLabel)
 		resp, _, derr := h.group.Do(coalKey, func() (*provider.CanonicalResponse, error) {
-			fresp, ferr := h.fetch(r.Context(), ad, ur)
+			fresp, ferr := h.fetch(fetchCtx, ad, ur)
 			if ferr != nil {
 				var rp *rawPassthrough
 				if errors.As(ferr, &rp) {
@@ -552,6 +620,10 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			h.breakerSuccess(breakerKey)
 			return fresp, ferr
 		})
+		if derr != nil {
+			fetchSpan.RecordError(derr)
+		}
+		fetchSpan.End()
 		if derr != nil {
 			var rp *rawPassthrough
 			if errors.As(derr, &rp) {
@@ -605,9 +677,14 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		if cacheable && p != nil && dec.Mode != cache.ModeOff {
 			// Store a redaction-scrubbed COPY (M18) — never the bytes we return to the
 			// client. storeView is the identity when redaction is off.
-			if serr := p.Store(r.Context(), req, h.storeView(resp)); serr != nil {
-				h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
+			stCtx, stSpan := h.tracer.StartSpan(r.Context(), "store")
+			stSpan.SetAttr("path", string(dec.Path))
+			serr := p.Store(stCtx, req, h.storeView(resp))
+			if serr != nil {
+				stSpan.RecordError(serr)
+				obs.LoggerFrom(r.Context()).Warn("cache store failed", "path", dec.Path, "err", serr)
 			}
+			stSpan.End()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-AgentCache", "miss")
@@ -788,6 +865,13 @@ func (h *Handler) buildUpstream(ctx context.Context, ad provider.Adapter, ur ups
 		for _, v := range vs {
 			hdr.Add(k, v)
 		}
+	}
+
+	// Correlation id forwarding (M19), opt-in. Carries ONLY the opaque request id —
+	// never the tenant or any credential — so an upstream/provider log can be joined
+	// to ours. Off by default.
+	if h.forwardReqID && ur.reqID != "" {
+		hdr.Set(obs.RequestIDHeader, ur.reqID)
 	}
 
 	rawQuery := ur.rawQuery

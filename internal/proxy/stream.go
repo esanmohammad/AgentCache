@@ -29,6 +29,7 @@ import (
 
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/keying"
+	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/shadow"
 )
@@ -88,9 +89,12 @@ func (h *Handler) handleStream(
 ) {
 	// Live hit: replay the cached stream as synthetic SSE.
 	if p != nil && dec.Mode == cache.ModeLive {
-		if resp, hit, lerr := p.Lookup(r.Context(), req); lerr == nil && hit {
+		lkCtx, lkSpan := h.tracer.StartSpan(r.Context(), "lookup")
+		resp, hit, lerr := p.Lookup(lkCtx, req)
+		lkSpan.End()
+		if lerr == nil && hit {
 			if err := h.replayStream(w, ad, resp, "hit"); err != nil {
-				h.log.Warn("stream replay failed", "path", dec.Path, "err", err)
+				obs.LoggerFrom(r.Context()).Warn("stream replay failed", "path", dec.Path, "err", err)
 			}
 			h.observe(start, string(dec.Path), provLabel, "hit")
 			h.account(req.Tenant, string(dec.Path), provLabel, "hit", resp)
@@ -125,7 +129,13 @@ func (h *Handler) handleStream(
 		return
 	}
 
-	up, err := h.openUpstream(r.Context(), ad, ur)
+	upCtx, upSpan := h.tracer.StartSpan(r.Context(), "upstream.open")
+	upSpan.SetAttr("provider", provLabel)
+	up, err := h.openUpstream(upCtx, ad, ur)
+	if err != nil {
+		upSpan.RecordError(err)
+	}
+	upSpan.End()
 	if err != nil {
 		// Transport-level failure (no HTTP response): retryable (status 0).
 		h.metrics.UpstreamErrors.Inc()
@@ -193,7 +203,7 @@ func (h *Handler) handleStream(
 	if derr != nil {
 		// Decode failed: the client still got the full raw stream (teed + drained),
 		// but we have no trustworthy canonical form to cache.
-		h.log.Warn("stream decode failed; forwarded raw, not cached", "path", dec.Path, "err", derr)
+		obs.LoggerFrom(r.Context()).Warn("stream decode failed; forwarded raw, not cached", "path", dec.Path, "err", derr)
 		h.observe(start, string(dec.Path), provLabel, "miss")
 		return
 	}
@@ -217,9 +227,13 @@ func (h *Handler) handleStream(
 	if cacheable && p != nil && dec.Mode != cache.ModeOff {
 		// Store a redaction-scrubbed copy (M18); the client already got the true live
 		// stream via the tee above. storeView is the identity when redaction is off.
-		if serr := p.Store(r.Context(), req, h.storeView(cr)); serr != nil {
-			h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
+		stCtx, stSpan := h.tracer.StartSpan(r.Context(), "store")
+		stSpan.SetAttr("path", string(dec.Path))
+		if serr := p.Store(stCtx, req, h.storeView(cr)); serr != nil {
+			stSpan.RecordError(serr)
+			obs.LoggerFrom(r.Context()).Warn("cache store failed", "path", dec.Path, "err", serr)
 		}
+		stSpan.End()
 	}
 	if cacheable {
 		h.observe(start, string(dec.Path), provLabel, "miss")

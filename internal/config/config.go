@@ -30,6 +30,37 @@ type Config struct {
 	ControlPlane  ControlPlane        `yaml:"control_plane"`
 	Security      Security            `yaml:"security"`
 	Admin         Admin               `yaml:"admin"`
+	Obs           Obs                 `yaml:"obs"`
+}
+
+// Obs configures observability (M19): request-id forwarding, OpenTelemetry
+// tracing (built only with -tags otel; the no-op default ignores it), and the
+// structured audit log. All default off/safe and add no dependency to the
+// default build except correlation (chi + slog, already linked).
+type Obs struct {
+	// ForwardRequestID copies the correlation id into an outbound
+	// X-AgentCache-Request-Id header on upstream requests. It carries neither the
+	// tenant nor any credential. Default off.
+	ForwardRequestID bool    `yaml:"forward_request_id,omitempty"`
+	Tracing          Tracing `yaml:"tracing,omitempty"`
+	Audit            Audit   `yaml:"audit,omitempty"`
+}
+
+// Tracing configures OpenTelemetry spans. Effective ONLY in a binary built with
+// -tags otel; the default build's NewTracer ignores it (no-op). Even under -tags
+// otel, Enabled=false keeps tracing off.
+type Tracing struct {
+	Enabled     bool    `yaml:"enabled"`
+	Endpoint    string  `yaml:"endpoint,omitempty"`     // OTLP collector (otel build); empty => spans to the logger
+	ServiceName string  `yaml:"service_name,omitempty"` // resource service.name (default "agentcache")
+	SampleRatio float64 `yaml:"sample_ratio,omitempty"` // (0,1) head ratio; <=0 or >=1 => always sample
+}
+
+// Audit toggles the structured audit log (mode changes, key mint/revoke, auth
+// denials, purges). Records go to slog (and an optional sink wired in code).
+// Default off; a disabled audit log is a no-op, never a credential leak.
+type Audit struct {
+	Enabled bool `yaml:"enabled"`
 }
 
 // Security configures M18's default-off encryption-at-rest and PII redaction.
@@ -397,6 +428,7 @@ func Default() Config {
 			RejectSafety: true, RejectSoftError: true,
 		},
 		ControlPlane: ControlPlane{Durable: false},
+		Obs:          Obs{Tracing: Tracing{ServiceName: "agentcache"}},
 	}
 }
 

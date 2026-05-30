@@ -214,3 +214,19 @@ dashboard:
   # X-Dashboard-Token, or ?token=). If auth is true and token is empty the
   # dashboard is NOT mounted (fail closed). Open the SPA at /_ac/?token=<token>.
   token: ""
+
+# Observability (M19) — all default off/safe. Request correlation (a per-request
+# id in logs + the X-AgentCache-Request-Id response header) is always on and adds
+# no dependency. Tracing requires building with -tags otel; the default binary
+# ignores the tracing block (no-op). The audit log is pure slog.
+obs:
+  # Forward the correlation id to the upstream provider in an
+  # X-AgentCache-Request-Id header (never the tenant or any credential).
+  forward_request_id: false
+  tracing:
+    enabled: false # effective ONLY in a binary built with `-tags otel`
+    endpoint: "" # OTLP collector; empty => spans emit to the logger
+    service_name: agentcache
+    sample_ratio: 0 # (0,1) head sampling ratio; <=0 or >=1 => always sample when enabled
+  audit:
+    enabled: false # structured audit log: mode changes, key mint/revoke, auth denials, purges

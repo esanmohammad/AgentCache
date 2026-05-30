@@ -1,6 +1,7 @@
 package shadow
 
 import (
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"time"
@@ -38,9 +39,15 @@ type Engine struct {
 	modes   *cache.Modes
 	metrics *obs.Metrics
 	log     *slog.Logger
+	audit   *obs.AuditLog // M19 audit trail; nil = no audit (Record is nil-safe)
 
 	sampleRate float64
 }
+
+// SetAudit installs the audit log so a drift auto-demote is recorded as an
+// attributed mode-change event (M19). nil (the default) leaves auditing off.
+// Wiring-time only.
+func (e *Engine) SetAudit(a *obs.AuditLog) { e.audit = a }
 
 // NewEngine wires the learning subsystem from cfg. modes is the runtime mode
 // registry the drift detector demotes through; metrics and log may be nil.
@@ -69,6 +76,20 @@ func (e *Engine) onDemote(route Route, matchRate float64, n int) {
 			"path", route.Path, "provider", route.Provider, "model", route.Model,
 			"tenant", route.Tenant, "match_rate", matchRate, "samples", n)
 	}
+	// Attributed audit record (M19): exactly one ActionModeChange per demotion,
+	// actor "drift-detector", live->shadow, with the triggering match-rate +
+	// sample count. ReqID is empty — a drift demotion has no request context (it
+	// may fire from an async sample). Tenant is the opaque id, never a credential.
+	e.audit.Record(obs.AuditEvent{
+		Actor:    "drift-detector",
+		Action:   obs.ActionModeChange,
+		Path:     string(route.Path),
+		Provider: route.Provider,
+		Tenant:   route.Tenant,
+		Before:   string(cache.ModeLive),
+		After:    string(cache.ModeShadow),
+		Detail:   fmt.Sprintf("model=%s match_rate=%.4f samples=%d", route.Model, matchRate, n),
+	})
 }
 
 // RecordDivergence records a SHADOW-mode observation: the candidate the lane

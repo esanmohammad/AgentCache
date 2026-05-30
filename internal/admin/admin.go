@@ -9,8 +9,11 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+
+	"agentcache/internal/obs"
 )
 
 // Purger performs tenant-/route-/key-scoped invalidation. Satisfied by
@@ -35,6 +38,7 @@ type Server struct {
 	keys       KeyManager
 	authorized func(*http.Request) bool // constant-time token check (fail-closed)
 	log        *slog.Logger
+	audit      *obs.AuditLog // M19 audit trail; nil = no audit (Record is nil-safe)
 }
 
 // New builds the admin server. authorized must be a fail-closed check (it returns
@@ -43,6 +47,10 @@ type Server struct {
 func New(purger Purger, keys KeyManager, authorized func(*http.Request) bool, log *slog.Logger) *Server {
 	return &Server{purger: purger, keys: keys, authorized: authorized, log: log}
 }
+
+// SetAudit installs the audit log so purge/mint/revoke are recorded as attributed
+// events (M19). nil leaves auditing off (Record is nil-safe). Wiring-time only.
+func (s *Server) SetAudit(a *obs.AuditLog) { s.audit = a }
 
 // Handler returns the admin routes as an http.Handler (method+path patterns,
 // Go 1.22+ ServeMux). Mount it under a base path (e.g. /admin) with
@@ -83,6 +91,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	reqID := obs.ReqIDFrom(r.Context())
 	switch {
 	case req.Key != "":
 		if err := s.purger.PurgeKey(r.Context(), req.Key); err != nil {
@@ -90,6 +99,9 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.log.Info("admin purge key")
+		// Exact-key purge carries no tenant attribution and the key itself must not
+		// be logged, so the audit record notes only the scope.
+		s.audit.Record(obs.AuditEvent{ReqID: reqID, Actor: "admin:" + reqID, Action: obs.ActionPurge, Detail: "scope=key purged=1"})
 		writeJSON(w, map[string]any{"purged": 1})
 	case req.Tenant == "":
 		http.Error(w, "tenant required (or provide an exact key)", http.StatusBadRequest)
@@ -100,6 +112,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.log.Info("admin purge route", "tenant", req.Tenant, "provider", req.Provider, "model", req.Model, "purged", n)
+		s.audit.Record(obs.AuditEvent{ReqID: reqID, Actor: "admin:" + reqID, Action: obs.ActionPurge, Tenant: req.Tenant, Provider: req.Provider, Detail: fmt.Sprintf("scope=route model=%s purged=%d", req.Model, n)})
 		writeJSON(w, map[string]any{"purged": n})
 	default:
 		n, err := s.purger.PurgeTenant(r.Context(), req.Tenant)
@@ -108,6 +121,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.log.Info("admin purge tenant", "tenant", req.Tenant, "purged", n)
+		s.audit.Record(obs.AuditEvent{ReqID: reqID, Actor: "admin:" + reqID, Action: obs.ActionPurge, Tenant: req.Tenant, Detail: fmt.Sprintf("scope=tenant purged=%d", n)})
 		writeJSON(w, map[string]any{"purged": n})
 	}
 }
@@ -140,6 +154,8 @@ func (s *Server) handleMintKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("admin minted key", "tenant", req.Tenant)
+	reqID := obs.ReqIDFrom(r.Context())
+	s.audit.Record(obs.AuditEvent{ReqID: reqID, Actor: "admin:" + reqID, Action: obs.ActionKeyMint, Tenant: req.Tenant, Detail: fmt.Sprintf("quota_per_min=%d", req.QuotaPerMin)})
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -162,6 +178,9 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("admin revoked key")
+	reqID := obs.ReqIDFrom(r.Context())
+	// The raw key is never logged; the revoke event carries only the scope/reqID.
+	s.audit.Record(obs.AuditEvent{ReqID: reqID, Actor: "admin:" + reqID, Action: obs.ActionKeyRevoke})
 	writeJSON(w, map[string]any{"ok": true})
 }
 

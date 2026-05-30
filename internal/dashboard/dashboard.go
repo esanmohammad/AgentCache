@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"agentcache/internal/cache"
+	"agentcache/internal/obs"
 )
 
 // KeyAdmin is the runtime proxy-key management seam (M13), satisfied by
@@ -29,7 +30,8 @@ type Server struct {
 	stats     *Stats
 	modes     *cache.Modes
 	authorize func(*http.Request) bool
-	keys      KeyAdmin // nil = /api/keys returns 404 (proxy_keys mode only)
+	keys      KeyAdmin      // nil = /api/keys returns 404 (proxy_keys mode only)
+	audit     *obs.AuditLog // M19 audit trail; nil = no audit (Record is nil-safe)
 	mux       *http.ServeMux
 }
 
@@ -52,6 +54,11 @@ func NewServer(stats *Stats, modes *cache.Modes, authorize func(*http.Request) b
 // SetKeyAdmin enables the runtime proxy-key API (M13). It is wired only in
 // proxy_keys mode; left unset, /api/keys returns 404 (fail closed). Wiring-time.
 func (s *Server) SetKeyAdmin(k KeyAdmin) { s.keys = k }
+
+// SetAudit installs the audit log so a dashboard mode change is recorded as an
+// attributed ActionModeChange (actor "dashboard:<reqID>"). nil leaves auditing
+// off (Record is nil-safe). Wiring-time only (M19).
+func (s *Server) SetAudit(a *obs.AuditLog) { s.audit = a }
 
 // Handler returns the dashboard's router, intended to be mounted under the base
 // path (e.g. chi r.Mount("/_ac", srv.Handler())), which strips the prefix so the
@@ -116,11 +123,30 @@ func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		mode := cache.Mode(ch.Mode)
+		// Capture the prior value BEFORE mutating so the audit record shows the real
+		// transition. A default change reads the path default; an override reads the
+		// resolved route mode.
+		var before cache.Mode
 		if ch.Provider == "" && ch.Tenant == "" {
+			before = s.modes.Default(cache.Name(ch.Path))
 			s.modes.SetDefault(cache.Name(ch.Path), mode)
 		} else {
+			before = s.modes.Mode(cache.Name(ch.Path), ch.Provider, ch.Tenant)
 			s.modes.Set(cache.Name(ch.Path), ch.Provider, ch.Tenant, mode)
 		}
+		// Attributed audit record (M19): exactly one ActionModeChange per change,
+		// actor "dashboard:<reqID>". The reqID is the correlation id chi installed.
+		reqID := obs.ReqIDFrom(r.Context())
+		s.audit.Record(obs.AuditEvent{
+			ReqID:    reqID,
+			Actor:    "dashboard:" + reqID,
+			Action:   obs.ActionModeChange,
+			Path:     ch.Path,
+			Provider: ch.Provider,
+			Tenant:   ch.Tenant,
+			Before:   string(before),
+			After:    string(mode),
+		})
 		writeJSON(w, http.StatusOK, s.modes.Snapshot())
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

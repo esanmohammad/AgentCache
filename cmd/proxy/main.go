@@ -82,6 +82,27 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// shutdown so the Listen goroutines stop before their backends close.
 	ctx, cancelDist := context.WithCancel(context.Background())
 
+	// Observability (M19): the structured audit log (default off) and the tracer.
+	// The tracer is the zero-cost no-op unless the binary is built with -tags otel
+	// AND obs.tracing.enabled; neither adds a dependency to the default build. Built
+	// early so the shutdown closure (below) can flush the tracer and so eng/handler/
+	// dashboard can be wired with them.
+	var audit *obs.AuditLog
+	if cfg.Obs.Audit.Enabled {
+		audit = obs.NewAuditLog(log, nil)
+		log.Info("audit log enabled")
+	}
+	tracer, terr := obs.NewTracer(obs.TracerConfig{
+		Enabled:     cfg.Obs.Tracing.Enabled,
+		Endpoint:    cfg.Obs.Tracing.Endpoint,
+		ServiceName: cfg.Obs.Tracing.ServiceName,
+		SampleRatio: cfg.Obs.Tracing.SampleRatio,
+	})
+	if terr != nil {
+		cancelDist()
+		return nil, nil, nil, fmt.Errorf("init tracer: %w", terr)
+	}
+
 	// Storage: L1 ristretto over an L2 that is either local bbolt (single-binary
 	// default) or a shared Redis (opt-in distributed mode, PLAN.md §8). In
 	// distributed mode a coordination bus keeps each instance's L1 coherent and
@@ -180,6 +201,11 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// first (cancel ctx), then close the bus, Redis, bbolt, and finally L1.
 	shutdown := func() {
 		cancelDist()
+		// Flush any buffered trace spans before releasing backends (no-op in the
+		// default build). Bounded so a stuck exporter can't hang shutdown.
+		tctx, tcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = tracer.Shutdown(tctx)
+		tcancel()
 		if bus != nil {
 			_ = bus.Close()
 		}
@@ -339,6 +365,8 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		TTLMin:          cfg.Learning.TTLMin.D(),
 		TTLMax:          cfg.Learning.TTLMax.D(),
 	}, modesReg, metrics, log)
+	// Drift auto-demotions are recorded as attributed audit events (M19).
+	eng.SetAudit(audit)
 
 	// Pattern 5: gate the semantic serve threshold on the learned threshold when
 	// configured (tool_selection.threshold: learned). Falls back to the static
@@ -386,6 +414,12 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	h.SetPrefixDetector(prefix.New(
 		cfg.Routes.Prefix.MinPrefixBytes, cfg.Routes.Prefix.Confirmations, cfg.Routes.Prefix.Window))
 
+	// Observability wiring (M19): the tracer (no-op default) brackets classify/
+	// lookup/upstream/store; the audit log records auth denials; the correlation id
+	// is forwarded upstream only when opted in (never tenant/credential).
+	h.SetObservability(tracer, audit)
+	h.SetForwardRequestID(cfg.Obs.ForwardRequestID)
+
 	// Auth & tenancy (PLAN.md §12). Passthrough is the single-tenant default
 	// (tenant derived from the client's own provider key, forwarded verbatim). In
 	// proxy_keys mode the proxy resolves a minted key to a tenant + the real
@@ -397,7 +431,15 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		for _, k := range cfg.Auth.Keys {
 			if perr := ks.Put(ctx, k.Key, auth.Record{Tenant: k.Tenant, UpstreamKey: k.UpstreamKey, QuotaPerMin: k.QuotaPerMin}); perr != nil {
 				log.Warn("seed proxy key", "tenant", k.Tenant, "err", perr)
+				continue
 			}
+			// Audit each seeded mint (M19) — tenant + quota only, never the key bytes.
+			audit.Record(obs.AuditEvent{
+				Actor:  "boot-seed",
+				Action: obs.ActionKeyMint,
+				Tenant: k.Tenant,
+				Detail: fmt.Sprintf("quota_per_min=%d", k.QuotaPerMin),
+			})
 		}
 		h.SetAuth(auth.NewProxyKeyAuth(ks), auth.NewQuotaLimiter(time.Minute))
 		keyAdmin = ks
@@ -469,6 +511,13 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	h.SetUpstreamConcurrency(cfg.Server.MaxUpstreamConcurrency)
 
 	r := chi.NewRouter()
+	// Middleware order (M19): RequestID assigns/honors the correlation id (it reads
+	// an inbound X-Request-Id), RequestLogger installs the request-scoped logger +
+	// echoes X-AgentCache-Request-Id, and Recoverer (kept last so panics in the
+	// handler are caught while the id/logger are already in context) converts a panic
+	// into a 500 instead of crashing the server.
+	r.Use(middleware.RequestID)
+	r.Use(obs.RequestLogger(log))
 	r.Use(middleware.Recoverer)
 	// Liveness, readiness, and metrics are registered directly on the root router
 	// (outside the Handler), so the in-flight limiter never sheds a probe.
@@ -506,6 +555,8 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 				authz = dashboard.TokenAuthorizer(cfg.Dashboard.Token)
 			}
 			ds := dashboard.NewServer(stats, modesReg, authz)
+			// Dashboard mode changes are recorded as attributed audit events (M19).
+			ds.SetAudit(audit)
 			// Runtime proxy-key mint/revoke (M13) is available only in proxy_keys
 			// mode; in passthrough keyAdmin is nil so /api/keys returns 404.
 			if keyAdmin != nil {
@@ -543,6 +594,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 				km = keyAdmin
 			}
 			as := admin.New(purger, km, dashboard.TokenAuthorizer(cfg.Admin.Token), log)
+			as.SetAudit(audit) // record purge/mint/revoke as attributed audit events (M19)
 			r.Handle("/admin/*", http.StripPrefix("/admin", as.Handler()))
 			log.Info("admin API mounted", "path", "/admin", "purge", cfg.Admin.Purge, "keys", km != nil)
 		}

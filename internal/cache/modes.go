@@ -35,6 +35,11 @@ type Modes struct {
 	// SetControlPlane that races a mutator (off the documented wiring-time path) is
 	// still race-free rather than a torn interface read.
 	cp atomic.Pointer[ControlPlane]
+	// auditHook, when set, is invoked once per committed mutation (local, remote, or
+	// hydrate) OUTSIDE the lock — the low-level "modes changed" signal the audit log
+	// (M19) wires onto. nil = no hook. Atomic so a wiring-time SetAuditHook is
+	// race-free against a mutator on the documented path.
+	auditHook atomic.Pointer[func(ModeEvent)]
 }
 
 // NewModes builds a registry seeded with the given per-path defaults. The map is
@@ -63,6 +68,30 @@ func (m *Modes) controlPlane() ControlPlane {
 	return nil
 }
 
+// SetAuditHook installs a callback fired once per committed mutation, outside the
+// lock (mirroring the drift detector's discipline so a hook that re-enters the
+// registry cannot deadlock). It is the generic mode-change signal the audit log
+// can attach to. nil leaves auditing off — no behavior change.
+//
+// CONTRACT: wiring-time only — call once before serving. The atomic pointer keeps
+// it race-free even so. The hook must not block (it runs synchronously on the
+// mutating goroutine).
+func (m *Modes) SetAuditHook(fn func(ModeEvent)) {
+	if fn == nil {
+		m.auditHook.Store(nil)
+		return
+	}
+	m.auditHook.Store(&fn)
+}
+
+// fireAudit invokes the audit hook if one is installed. Callers MUST invoke it
+// after releasing m.mu so the hook runs outside the lock.
+func (m *Modes) fireAudit(ev ModeEvent) {
+	if p := m.auditHook.Load(); p != nil {
+		(*p)(ev)
+	}
+}
+
 // Mode resolves the effective mode for the route: override > path default > Off.
 func (m *Modes) Mode(path Name, provider, tenant string) Mode {
 	m.mu.RLock()
@@ -88,39 +117,66 @@ const maxOverrides = 8192
 // abusive or buggy control-plane caller. When a control plane is installed the
 // change is persisted + broadcast after the local mutation.
 func (m *Modes) Set(path Name, provider, tenant string, mode Mode) {
-	m.setLocal(path, provider, tenant, mode)
+	committed := m.setLocal(path, provider, tenant, mode)
+	ev := ModeEvent{Op: OpSet, Path: path, Provider: provider, Tenant: tenant, Mode: mode}
+	// Fire the audit hook only when the mutation actually committed, honoring the
+	// "once per committed mutation" contract — a new key rejected by the
+	// maxOverrides cap is a no-op and must not emit a phantom audit record.
+	if committed {
+		m.fireAudit(ev)
+	}
 	if cp := m.controlPlane(); cp != nil {
-		cp.Apply(ModeEvent{Op: OpSet, Path: path, Provider: provider, Tenant: tenant, Mode: mode})
+		cp.Apply(ev)
 	}
 }
 
 // setLocal performs only the in-memory override mutation (no broadcast). It is
 // the single place the maxOverrides bound is enforced, so the local, remote, and
-// hydrate paths all respect it identically.
-func (m *Modes) setLocal(path Name, provider, tenant string, mode Mode) {
+// hydrate paths all respect it identically. It returns true when the override was
+// actually written (an update is always written; a NEW key past the cap is
+// rejected and returns false), so callers can gate the audit hook on a real
+// commit.
+func (m *Modes) setLocal(path Name, provider, tenant string, mode Mode) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := routeKey{path, provider, tenant}
 	if _, exists := m.overrides[k]; !exists && len(m.overrides) >= maxOverrides {
-		return
+		return false
 	}
 	m.overrides[k] = mode
+	return true
 }
 
 // Unset removes a per-route override so the route falls back to its path default.
 // Used by the dashboard to clear a previously-installed override (and to keep the
 // override map from accumulating stale entries).
 func (m *Modes) Unset(path Name, provider, tenant string) {
-	m.unsetLocal(path, provider, tenant)
+	removed := m.unsetLocal(path, provider, tenant)
+	ev := ModeEvent{Op: OpUnset, Path: path, Provider: provider, Tenant: tenant}
+	// Audit only a real removal — unsetting an absent override is a no-op and must
+	// not emit a phantom audit record (honoring the "once per committed mutation"
+	// contract). cp.Apply stays unconditional: in a cluster, broadcasting a
+	// redundant unset is harmless and aids convergence (M17 behavior unchanged).
+	if removed {
+		m.fireAudit(ev)
+	}
 	if cp := m.controlPlane(); cp != nil {
-		cp.Apply(ModeEvent{Op: OpUnset, Path: path, Provider: provider, Tenant: tenant})
+		cp.Apply(ev)
 	}
 }
 
-func (m *Modes) unsetLocal(path Name, provider, tenant string) {
+// unsetLocal removes a per-route override, returning true only when a key was
+// actually present and deleted (so callers can gate the audit hook on a real
+// commit).
+func (m *Modes) unsetLocal(path Name, provider, tenant string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.overrides, routeKey{path, provider, tenant})
+	k := routeKey{path, provider, tenant}
+	if _, exists := m.overrides[k]; !exists {
+		return false
+	}
+	delete(m.overrides, k)
+	return true
 }
 
 // Default returns the configured per-path default mode (or ModeOff if unset).
@@ -138,8 +194,10 @@ func (m *Modes) Default(path Name) Mode {
 // affects every tenant that has no explicit override for the path.
 func (m *Modes) SetDefault(path Name, mode Mode) {
 	m.setDefaultLocal(path, mode)
+	ev := ModeEvent{Op: OpSetDefault, Path: path, Mode: mode}
+	m.fireAudit(ev)
 	if cp := m.controlPlane(); cp != nil {
-		cp.Apply(ModeEvent{Op: OpSetDefault, Path: path, Mode: mode})
+		cp.Apply(ev)
 	}
 }
 
@@ -163,15 +221,23 @@ func (m *Modes) applyEventLocal(ev ModeEvent) {
 	// bus message, or a corrupted persisted blob): drop it rather than fall open to
 	// an override that could flip a route toward live. Only the three known ops
 	// mutate state.
+	var committed bool
 	switch ev.Op {
 	case OpSet:
-		m.setLocal(ev.Path, ev.Provider, ev.Tenant, ev.Mode)
+		committed = m.setLocal(ev.Path, ev.Provider, ev.Tenant, ev.Mode)
 	case OpSetDefault:
 		m.setDefaultLocal(ev.Path, ev.Mode)
+		committed = true // a default write always commits
 	case OpUnset:
-		m.unsetLocal(ev.Path, ev.Provider, ev.Tenant)
+		committed = m.unsetLocal(ev.Path, ev.Provider, ev.Tenant)
 	default:
 		// Unknown op: ignored (the controlplane Listen layer logs malformed input).
+		return
+	}
+	// Each local helper released m.mu before returning, so the audit hook runs
+	// outside the lock for the remote/hydrate path too — and only on a real commit.
+	if committed {
+		m.fireAudit(ev)
 	}
 }
 
