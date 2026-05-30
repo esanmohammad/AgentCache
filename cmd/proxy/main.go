@@ -119,6 +119,12 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	var bus store.Bus
 	var l2 *store.Bbolt
 	var ready func(context.Context) error
+	// cpDurable is the RAW durable backend handed to the control plane (M24): the
+	// shared Redis in distributed mode (a store.VersionedKV, so the per-route CAS is
+	// atomic cluster-wide) or the local bbolt otherwise. Deliberately NOT the
+	// encrypted/tiered cache wrapper — mode flags are not user data, and a raw handle
+	// keeps the version header visible to the CAS and reads fresh (no L1 staleness).
+	var cpDurable store.KV
 
 	// Encryption-at-rest (M18, default off): seal the DURABLE tier (bbolt / shared
 	// Redis) with AES-256-GCM. L1 (RAM) stays plaintext — encryption protects data
@@ -169,6 +175,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 			return nil, nil, nil, fmt.Errorf("listen invalidations: %w", lerr)
 		}
 		kv = dist
+		cpDurable = rkv // raw shared Redis: atomic VersionedKV CAS + Scanner, unencrypted
 		rc := rkv
 		ready = func(c context.Context) error { return rc.Client().Ping(c).Err() }
 		log.Info("distributed mode", "redis", cfg.Storage.Redis.Addr, "tls", cfg.Storage.Redis.TLS)
@@ -188,6 +195,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 			return nil, nil, nil, fmt.Errorf("encrypt L2: %w", serr)
 		}
 		kv = store.NewTiered(l1, sealedL2)
+		cpDurable = l2 // raw bbolt: Scanner; the control plane versions via cp.mu RCW (single writer)
 		bdb := l2
 		// A Get on a missing key returns ok=false,err=nil, so a nil error means the
 		// DB file is open and reachable. The probe uses the RAW bbolt (the "_readyz"
@@ -292,6 +300,10 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		cache.PathPrefix:   cache.Mode(string(cfg.Routes.Prefix.Mode)),
 		cache.PathSemantic: cache.Mode(string(cfg.Routes.Semantic.Mode)),
 	})
+	// Stamp this process's origin id BEFORE any mutation (M24), so every versioned
+	// mode event — including the embedder-safety demotion below — carries it. Harmless
+	// without a control plane (no peer to tiebreak against).
+	modesReg.SetNodeID(controlPlaneNodeID())
 	// Refuse to serve the semantic lane LIVE on the lexical bag baseline unless
 	// explicitly allowed (M14): paraphrases miss and a one-token negation can
 	// false-hit, so a live serve off the baseline is unsafe. Demotes to shadow.
@@ -326,7 +338,11 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// otherwise); bus is non-nil only in distributed mode (the cross-instance leg).
 	// All failures fall back to the in-memory registry — never fatal.
 	if cfg.ControlPlane.Durable {
-		cp := controlplane.New(kv, bus, modesReg, log)
+		// The control plane uses the RAW durable backend (cpDurable), not the
+		// encrypted/tiered cache kv: mode flags are not user data, and a raw handle
+		// keeps the per-route version CAS atomic + the version header readable. The
+		// node id (the M24 version tiebreak) was already set right after NewModes.
+		cp := controlplane.New(cpDurable, bus, modesReg, log)
 		modesReg.SetControlPlane(cp)
 		// Bounded retry: a persisted kill-switch/demotion is a SAFETY override, so a
 		// transient L2 blip at restart must not silently drop it and fall back to the
@@ -749,4 +765,17 @@ func run(srv *http.Server, shutdown func(), cfg config.Config, log *slog.Logger)
 	}
 	shutdown()
 	log.Info("stopped")
+}
+
+// controlPlaneNodeID returns a stable, unique-per-process origin id (hostname:pid)
+// used as the deterministic version tiebreak in the M24 control plane when two
+// nodes version the same route with the same Lamport counter. A failed hostname
+// lookup degrades to "node" — the pid still distinguishes processes on a host, and
+// the id only ever breaks ties between otherwise-equal versions.
+func controlPlaneNodeID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "node"
+	}
+	return host + ":" + strconv.Itoa(os.Getpid())
 }

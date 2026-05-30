@@ -11,7 +11,46 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-var _ Scanner = (*Redis)(nil)
+var (
+	_ Scanner     = (*Redis)(nil)
+	_ VersionedKV = (*Redis)(nil)
+)
+
+// setIfNewerScript atomically writes ARGV[2] under KEYS[1] IFF the incoming version
+// header ARGV[1] sorts strictly after the header of the value already stored (the
+// bytes up to the first '\n'), or nothing is stored / the stored value is
+// header-less (old/foreign format — overwrite to self-heal). It is the cluster-wide
+// CAS that makes the control plane's per-route mode state convergent (M24): two
+// instances racing to write one route cannot leave the LOWER version durable.
+// cjson-free (header is a sortable byte-string) so it runs under miniredis too.
+const setIfNewerScript = `
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  local nl = string.find(cur, '\n', 1, true)
+  if nl ~= nil and string.sub(cur, 1, nl - 1) >= ARGV[1] then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+local ttl = tonumber(ARGV[3])
+if ttl ~= nil and ttl > 0 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return 1`
+
+// SetIfNewer implements [VersionedKV] over a single atomic EVAL. ttl<=0 stores
+// without expiry (matching Set). Returns whether the value was written.
+func (r *Redis) SetIfNewer(ctx context.Context, key, header string, val []byte, ttl time.Duration) (bool, error) {
+	ms := ttl.Milliseconds()
+	if ttl <= 0 {
+		ms = 0
+	}
+	n, err := r.c.Eval(ctx, setIfNewerScript, []string{key}, header, val, ms).Int64()
+	if err != nil {
+		return false, fmt.Errorf("store: redis setifnewer %q: %w", key, err)
+	}
+	return n == 1, nil
+}
 
 // Redis is a byte KV backed by a Redis server (go-redis v9). It implements [KV]
 // and is the shared L2 tier in distributed deployments (PLAN.md §8): every proxy

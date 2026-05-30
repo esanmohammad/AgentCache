@@ -40,7 +40,33 @@ type Modes struct {
 	// (M19) wires onto. nil = no hook. Atomic so a wiring-time SetAuditHook is
 	// race-free against a mutator on the documented path.
 	auditHook atomic.Pointer[func(ModeEvent)]
+
+	// M24 versioned convergence. Each route carries a logical version so a peer's
+	// delta is applied in last-writer-wins order rather than receive order, making
+	// cluster propagation an LWW-register CRDT (strong eventual consistency): every
+	// node converges to the same per-route winner regardless of the order deltas
+	// arrive, and a late-arriving OLDER delta can no longer overwrite a newer one.
+	// All three fields are guarded by m.mu.
+	nodeID   string                  // this process's origin id for version tiebreaks ("" for a lone in-memory node)
+	lamport  uint64                  // monotonic logical clock, advanced past every local AND observed-remote version
+	versions map[verKey]EventVersion // per-route last-applied version (present overrides and unset tombstones alike)
 }
+
+// verKey namespaces a route's version. OpSet and OpUnset on the same route SHARE a
+// key (isDefault=false) so an unset can supersede the set it removes; OpSetDefault
+// gets its own namespace (isDefault=true) so a path default and a same-path
+// override keep independent version histories.
+type verKey struct {
+	isDefault bool
+	rk        routeKey
+}
+
+// maxVersions bounds the per-route version map. Present overrides are already
+// bounded by maxOverrides; this additionally caps the tombstone versions left
+// behind by unsets so route churn cannot grow the map without limit. Past the cap
+// a brand-new route is simply not version-tracked — that one route degrades to
+// receive-order (pre-M24 behavior); already-tracked routes always update. Fail-safe.
+const maxVersions = 2 * maxOverrides
 
 // NewModes builds a registry seeded with the given per-path defaults. The map is
 // copied; later mutation of the caller's map has no effect on the registry.
@@ -49,7 +75,60 @@ func NewModes(defaults map[Name]Mode) *Modes {
 	for k, v := range defaults {
 		cp[k] = v
 	}
-	return &Modes{defaults: cp, overrides: make(map[routeKey]Mode)}
+	return &Modes{
+		defaults:  cp,
+		overrides: make(map[routeKey]Mode),
+		versions:  make(map[verKey]EventVersion),
+	}
+}
+
+// SetNodeID sets this process's origin id, used as the deterministic tiebreak when
+// two nodes version the same route with the same Lamport counter (M24). It should
+// be stable and unique per process (e.g. hostname+pid). CONTRACT: wiring-time only,
+// before serving and before Hydrate. "" (the default) is fine for a single
+// in-memory node — versions stay monotonic, there is just no peer to tiebreak with.
+func (m *Modes) SetNodeID(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodeID = id
+}
+
+// nextVersionLocked advances the Lamport clock and stamps it with this node's
+// origin, yielding the version for a fresh LOCAL mutation. Caller holds m.mu.
+func (m *Modes) nextVersionLocked() EventVersion {
+	m.lamport++
+	return EventVersion{Ver: m.lamport, Origin: m.nodeID}
+}
+
+// observeLocked advances the Lamport clock past a version observed from a peer (the
+// Lamport receive rule) so this node's next local version is causally newer than
+// anything it has seen — even if the observed event itself is dropped as stale.
+// Caller holds m.mu.
+func (m *Modes) observeLocked(ver uint64) {
+	if ver > m.lamport {
+		m.lamport = ver
+	}
+}
+
+// supersedesLocked reports whether ver should be applied to the route given the
+// version already recorded. An untracked route (no recorded version) is always
+// superseded — the first writer wins trivially. Caller holds m.mu.
+func (m *Modes) supersedesLocked(vk verKey, ver EventVersion) bool {
+	cur, ok := m.versions[vk]
+	if !ok {
+		return true
+	}
+	return ver.Supersedes(cur)
+}
+
+// recordVersionLocked stores ver as the route's last-applied version, enforcing
+// maxVersions on a NEW route (an already-tracked route always updates). Caller
+// holds m.mu.
+func (m *Modes) recordVersionLocked(vk verKey, ver EventVersion) {
+	if _, exists := m.versions[vk]; !exists && len(m.versions) >= maxVersions {
+		return // version map full: this new route degrades to unversioned (fail-safe)
+	}
+	m.versions[vk] = ver
 }
 
 // SetControlPlane installs the durable/cluster control plane (M17). After this,
@@ -114,11 +193,11 @@ const maxOverrides = 8192
 // Set installs an explicit per-route override. Used by drift auto-demote and the
 // dashboard's live controls. Creating a new override beyond maxOverrides is a
 // no-op (existing overrides can always be updated), bounding memory against an
-// abusive or buggy control-plane caller. When a control plane is installed the
-// change is persisted + broadcast after the local mutation.
+// abusive or buggy control-plane caller. The change is stamped with a fresh local
+// version (M24) and, when a control plane is installed, persisted + broadcast.
 func (m *Modes) Set(path Name, provider, tenant string, mode Mode) {
-	committed := m.setLocal(path, provider, tenant, mode)
-	ev := ModeEvent{Op: OpSet, Path: path, Provider: provider, Tenant: tenant, Mode: mode}
+	committed, ver := m.localMutate(OpSet, routeKey{path, provider, tenant}, mode, false)
+	ev := ModeEvent{Op: OpSet, Path: path, Provider: provider, Tenant: tenant, Mode: mode, Ver: ver.Ver, Origin: ver.Origin}
 	// Fire the audit hook only when the mutation actually committed, honoring the
 	// "once per committed mutation" contract — a new key rejected by the
 	// maxOverrides cap is a no-op and must not emit a phantom audit record.
@@ -130,53 +209,21 @@ func (m *Modes) Set(path Name, provider, tenant string, mode Mode) {
 	}
 }
 
-// setLocal performs only the in-memory override mutation (no broadcast). It is
-// the single place the maxOverrides bound is enforced, so the local, remote, and
-// hydrate paths all respect it identically. It returns true when the override was
-// actually written (an update is always written; a NEW key past the cap is
-// rejected and returns false), so callers can gate the audit hook on a real
-// commit.
-func (m *Modes) setLocal(path Name, provider, tenant string, mode Mode) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := routeKey{path, provider, tenant}
-	if _, exists := m.overrides[k]; !exists && len(m.overrides) >= maxOverrides {
-		return false
-	}
-	m.overrides[k] = mode
-	return true
-}
-
 // Unset removes a per-route override so the route falls back to its path default.
-// Used by the dashboard to clear a previously-installed override (and to keep the
-// override map from accumulating stale entries).
+// It leaves a versioned tombstone (M24) so a later LOWER-versioned Set for the same
+// route — local, broadcast, or hydrated — cannot resurrect the override.
 func (m *Modes) Unset(path Name, provider, tenant string) {
-	removed := m.unsetLocal(path, provider, tenant)
-	ev := ModeEvent{Op: OpUnset, Path: path, Provider: provider, Tenant: tenant}
+	removed, ver := m.localMutate(OpUnset, routeKey{path, provider, tenant}, ModeOff, false)
+	ev := ModeEvent{Op: OpUnset, Path: path, Provider: provider, Tenant: tenant, Ver: ver.Ver, Origin: ver.Origin}
 	// Audit only a real removal — unsetting an absent override is a no-op and must
-	// not emit a phantom audit record (honoring the "once per committed mutation"
-	// contract). cp.Apply stays unconditional: in a cluster, broadcasting a
-	// redundant unset is harmless and aids convergence (M17 behavior unchanged).
+	// not emit a phantom audit record. cp.Apply stays unconditional: the tombstone
+	// must still persist + broadcast so the delete converges cluster-wide.
 	if removed {
 		m.fireAudit(ev)
 	}
 	if cp := m.controlPlane(); cp != nil {
 		cp.Apply(ev)
 	}
-}
-
-// unsetLocal removes a per-route override, returning true only when a key was
-// actually present and deleted (so callers can gate the audit hook on a real
-// commit).
-func (m *Modes) unsetLocal(path Name, provider, tenant string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := routeKey{path, provider, tenant}
-	if _, exists := m.overrides[k]; !exists {
-		return false
-	}
-	delete(m.overrides, k)
-	return true
 }
 
 // Default returns the configured per-path default mode (or ModeOff if unset).
@@ -193,52 +240,110 @@ func (m *Modes) Default(path Name) Mode {
 // override applies). Used by the dashboard's global live controls. A change here
 // affects every tenant that has no explicit override for the path.
 func (m *Modes) SetDefault(path Name, mode Mode) {
-	m.setDefaultLocal(path, mode)
-	ev := ModeEvent{Op: OpSetDefault, Path: path, Mode: mode}
+	_, ver := m.localMutate(OpSetDefault, routeKey{path: path}, mode, true)
+	ev := ModeEvent{Op: OpSetDefault, Path: path, Mode: mode, Ver: ver.Ver, Origin: ver.Origin}
 	m.fireAudit(ev)
 	if cp := m.controlPlane(); cp != nil {
 		cp.Apply(ev)
 	}
 }
 
-func (m *Modes) setDefaultLocal(path Name, mode Mode) {
+// localMutate assigns a fresh local version, applies op to the maps, and records
+// the version — all under m.mu — returning whether the in-memory state changed and
+// the version stamped onto the broadcast event. A mutation refused by the
+// maxOverrides cap returns committed=false; the Lamport clock still advanced, which
+// is harmless (versions stay monotonic).
+func (m *Modes) localMutate(op string, rk routeKey, mode Mode, isDefault bool) (bool, EventVersion) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.defaults[path] = mode
+	ver := m.nextVersionLocked()
+	return m.mutateLocked(op, rk, mode, isDefault, ver), ver
+}
+
+// mutateLocked applies one op to the maps and records ver as the route's version,
+// under the assumption the caller holds m.mu. It is the single place the
+// maxOverrides bound is enforced, so the local, remote, and hydrate paths respect
+// it identically. It does NOT itself version-gate — callers decide first whether
+// ver should win. It returns whether the override/default state actually changed
+// (the audit-commit signal): a cap-refused new override and an unset of an absent
+// override both return false, while every applied set/default returns true.
+func (m *Modes) mutateLocked(op string, rk routeKey, mode Mode, isDefault bool, ver EventVersion) bool {
+	vk := verKey{isDefault: isDefault, rk: rk}
+	switch op {
+	case OpSet:
+		if _, exists := m.overrides[rk]; !exists && len(m.overrides) >= maxOverrides {
+			return false
+		}
+		m.overrides[rk] = mode
+		m.recordVersionLocked(vk, ver)
+		return true
+	case OpUnset:
+		_, existed := m.overrides[rk]
+		delete(m.overrides, rk)
+		// Record the tombstone version even when nothing was present, so a later
+		// lower-versioned Set for this exact route is gated out (LWW for deletes).
+		m.recordVersionLocked(vk, ver)
+		return existed
+	case OpSetDefault:
+		m.defaults[rk.path] = mode
+		m.recordVersionLocked(vk, ver)
+		return true
+	}
+	return false
 }
 
 // ApplyRemote applies a mode change that originated elsewhere (a peer's broadcast
 // or boot-time replay) to the local maps ONLY — it never re-broadcasts, so an
-// applied delta cannot echo back into a publish loop. It is idempotent: applying
-// a change the registry already reflects is a no-op. Remote writes go through the
-// same setLocal/unsetLocal/setDefaultLocal helpers, so the routeKey triple and
-// the maxOverrides bound are enforced identically to local writes — preserving
-// tenant isolation at the control plane.
+// applied delta cannot echo back into a publish loop. It version-gates the event
+// (M24): the change is applied only if its (Ver, Origin) supersedes the version
+// already recorded for the route, so a late-arriving OLDER delta is dropped and
+// every node converges to the same per-route winner regardless of receive order;
+// re-applying a change the registry already reflects (a self-echo or a replay) is a
+// no-op. Remote writes go through the same mutateLocked helper as local writes, so
+// the routeKey triple and the maxOverrides bound are enforced identically —
+// preserving tenant isolation at the control plane.
 func (m *Modes) ApplyRemote(ev ModeEvent) { m.applyEventLocal(ev) }
 
 func (m *Modes) applyEventLocal(ev ModeEvent) {
-	// Fail CLOSED on an unrecognized op (a forward-incompatible peer, a corrupted
-	// bus message, or a corrupted persisted blob): drop it rather than fall open to
-	// an override that could flip a route toward live. Only the three known ops
-	// mutate state.
-	var committed bool
-	switch ev.Op {
-	case OpSet:
-		committed = m.setLocal(ev.Path, ev.Provider, ev.Tenant, ev.Mode)
-	case OpSetDefault:
-		m.setDefaultLocal(ev.Path, ev.Mode)
-		committed = true // a default write always commits
-	case OpUnset:
-		committed = m.unsetLocal(ev.Path, ev.Provider, ev.Tenant)
-	default:
-		// Unknown op: ignored (the controlplane Listen layer logs malformed input).
-		return
-	}
-	// Each local helper released m.mu before returning, so the audit hook runs
-	// outside the lock for the remote/hydrate path too — and only on a real commit.
+	committed := m.remoteMutate(ev)
+	// remoteMutate released m.mu before returning, so the audit hook runs outside
+	// the lock for the remote/hydrate path too — and only on a real commit.
 	if committed {
 		m.fireAudit(ev)
 	}
+}
+
+// remoteMutate version-gates ev and applies it iff its (Ver, Origin) supersedes the
+// route's recorded version. It advances the Lamport clock past ev.Ver REGARDLESS of
+// whether the event wins (the Lamport receive rule, so this node's next local
+// version outranks anything it has observed). It fails CLOSED on an unrecognized op
+// — dropped rather than allowed to flip a route toward live. Returns whether the
+// in-memory override/default state changed.
+func (m *Modes) remoteMutate(ev ModeEvent) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.observeLocked(ev.Ver)
+
+	isDefault := ev.Op == OpSetDefault
+	var rk routeKey
+	if isDefault {
+		rk = routeKey{path: ev.Path}
+	} else {
+		rk = routeKey{ev.Path, ev.Provider, ev.Tenant}
+	}
+	switch ev.Op {
+	case OpSet, OpUnset, OpSetDefault:
+		// recognized op
+	default:
+		return false // unknown op: ignored (the controlplane Listen layer logs it)
+	}
+	vk := verKey{isDefault: isDefault, rk: rk}
+	incoming := EventVersion{Ver: ev.Ver, Origin: ev.Origin}
+	if !m.supersedesLocked(vk, incoming) {
+		return false // an older/equal delta: drop (the route has already converged)
+	}
+	return m.mutateLocked(ev.Op, rk, ev.Mode, isDefault, incoming)
 }
 
 // Hydrate replays the control plane's persisted state onto the registry at boot,

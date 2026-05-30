@@ -53,8 +53,15 @@ storage:
 # concurrent CONFLICTING writes to one route from different nodes may briefly
 # diverge until the next write/restart; durable state is authoritative on restart.
 # Drift auto-demotes converge safely (all nodes demote to the same value).
-# Default ON: with durable state the persisted snapshot — not this file — is
-# authoritative for modes (point at a fresh DB to reset).
+# Default ON: with durable state the persisted state — not this file — is
+# authoritative for modes (point at a fresh DB, or clear the "acmode:r:"/"acmode:d:"
+# keys, to reset). M24: each route is persisted under its own versioned key and
+# converges across the cluster by last-writer-wins (a per-route Lamport version +
+# node-id tiebreak), so a late or concurrent peer write can no longer drop or
+# regress a route. NOTE: M24 changed the on-disk scheme from the old single
+# "acmode:state" snapshot to per-route keys; an in-place upgrade does NOT migrate
+# the old key, so durable mode state re-seeds from this file on the first M24 boot
+# (re-apply any runtime demotion/kill-switch via the dashboard). Pre-release.
 control_plane:
   durable: true
 

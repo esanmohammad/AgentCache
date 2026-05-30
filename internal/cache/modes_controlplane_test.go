@@ -48,8 +48,25 @@ func TestPublicMutatorsBroadcast(t *testing.T) {
 		{Op: OpUnset, Path: PathTool, Provider: "anthropic", Tenant: "acme"},
 	}
 	for i, w := range want {
-		if cp.applied[i] != w {
-			t.Errorf("event[%d] = %+v, want %+v", i, cp.applied[i], w)
+		// Compare op + route only; the M24 version is asserted separately below.
+		got := cp.applied[i]
+		got.Ver, got.Origin = 0, ""
+		if got != w {
+			t.Errorf("event[%d] = %+v, want %+v (ignoring version)", i, cp.applied[i], w)
+		}
+	}
+	// M24: each local mutation stamps a strictly-increasing nonzero Lamport version
+	// (origin "" — no node id configured in this test).
+	if cp.applied[0].Ver == 0 {
+		t.Error("first local mutation must carry a nonzero version")
+	}
+	for i := 1; i < len(cp.applied); i++ {
+		if cp.applied[i].Ver <= cp.applied[i-1].Ver {
+			t.Errorf("versions must strictly increase: event[%d].Ver=%d <= event[%d].Ver=%d",
+				i, cp.applied[i].Ver, i-1, cp.applied[i-1].Ver)
+		}
+		if cp.applied[i].Origin != "" {
+			t.Errorf("event[%d].Origin = %q, want \"\" (no node id set)", i, cp.applied[i].Origin)
 		}
 	}
 	// Memory reflects the mutations (Unset cleared the override -> back to default).
@@ -150,11 +167,12 @@ func TestNilControlPlaneIsInert(t *testing.T) {
 }
 
 // TestApplyRemoteRespectsMaxOverrides: replayed overrides go through the same
-// bounded setLocal, so a flood of remote events cannot grow the map past the cap.
+// bounded mutateLocked, so a flood of remote events cannot grow the map past the
+// cap. Each carries a distinct ascending version so the version gate admits it.
 func TestApplyRemoteRespectsMaxOverrides(t *testing.T) {
 	m := NewModes(map[Name]Mode{PathTool: ModeLive})
 	for i := 0; i < maxOverrides+100; i++ {
-		m.ApplyRemote(ModeEvent{Op: OpSet, Path: PathTool, Provider: "p", Tenant: tenantN(i), Mode: ModeShadow})
+		m.ApplyRemote(ModeEvent{Op: OpSet, Path: PathTool, Provider: "p", Tenant: tenantN(i), Mode: ModeShadow, Ver: uint64(i + 1), Origin: "peer"})
 	}
 	m.mu.RLock()
 	n := len(m.overrides)

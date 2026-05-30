@@ -104,13 +104,15 @@ type Admin struct {
 	Purge   bool   `yaml:"purge,omitempty"`
 }
 
-// ControlPlane configures the durable + cluster-global mode control plane (M17):
-// whether per-route mode overrides and per-path defaults survive restarts (and,
-// when storage.redis.distributed is also on, propagate across the cluster).
-// Default ON: drift demotions and dashboard kill-switches persist to L2 and
-// replay at boot. NOTE: with durable state, the persisted snapshot — not the
-// config file — is authoritative for modes; wipe acmode:state (fresh DB) to make
-// the config authoritative again. Set durable:false for a purely in-memory registry.
+// ControlPlane configures the durable + cluster-global mode control plane (M17),
+// with per-route versioned convergence (M24): whether per-route mode overrides and
+// per-path defaults survive restarts (and, when storage.redis.distributed is also
+// on, propagate across the cluster, converging via last-writer-wins by version).
+// Default ON: drift demotions and dashboard kill-switches persist and replay at
+// boot. NOTE: with durable state, the persisted state — not the config file — is
+// authoritative for modes; clear the control-plane keys (the "acmode:r:"/"acmode:d:"
+// prefixes, e.g. a fresh bbolt path or FLUSH of those Redis keys) to make the config
+// authoritative again. Set durable:false for a purely in-memory registry.
 type ControlPlane struct {
 	// Durable persists the mode registry (drift demotions, dashboard kill-switches)
 	// to the configured L2 and replays it at boot. With storage.redis.distributed

@@ -33,6 +33,26 @@ type Scanner interface {
 // implement Scanner (e.g. the in-memory L1 alone).
 var ErrScanUnsupported = errors.New("store: scan not supported by this backend")
 
+// VersionedKV is an OPTIONAL KV capability: an ATOMIC compare-by-version put. It
+// is the control plane's consensus-lite primitive (M24): a slow peer's blind write
+// can no longer drop a higher-versioned per-route mode state across the cluster.
+//
+// The stored value MUST begin with a sortable version header followed by a newline
+// ("<header>\n<payload>"). SetIfNewer writes val (which carries that header) IFF
+// the supplied header sorts STRICTLY AFTER the header of the value currently stored
+// under key — or nothing is stored — and reports whether it wrote. The compare +
+// write are one atomic step on the backend (a Redis EVAL), so concurrent writers
+// from different processes cannot lose an update. Callers type-assert for it and
+// fall back to a coarser read-compare-write when it is absent (e.g. a single-process
+// bbolt durable tier, where a process-local lock already serializes writers).
+//
+// Header ordering must be lexical so a byte-string >= comparison matches the
+// caller's logical version order (the control plane zero-pads the counter to a
+// fixed width and appends the origin, so lexical order == (counter, origin) order).
+type VersionedKV interface {
+	SetIfNewer(ctx context.Context, key, header string, val []byte, ttl time.Duration) (wrote bool, err error)
+}
+
 // Hit is a vector search result.
 type Hit struct {
 	ID    string
