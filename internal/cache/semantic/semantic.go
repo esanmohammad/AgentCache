@@ -82,6 +82,11 @@ type Path struct {
 	// (M12 adaptive TTL). nil = static ttl. Read-only after wiring.
 	ttlCtl cache.TTLController
 
+	// negationGuard, when true, vetoes a serve whose candidate disagrees with the
+	// query on a negation/antonym token (M14 safety veto). Serve-path only — it
+	// never affects LookupScored (shadow). Read-only after wiring.
+	negationGuard bool
+
 	mu      sync.Mutex
 	corpora map[string]*corpus
 
@@ -134,6 +139,10 @@ func (p *Path) SetThresholdFunc(fn ThresholdFunc) { p.thresholdFn = fn }
 // wiring setters it must be called before the path serves traffic (read-only
 // afterwards). When unset the lane stores with the static configured TTL.
 func (p *Path) SetTTLController(c cache.TTLController) { p.ttlCtl = c }
+
+// SetNegationGuard enables the default-off negation/antonym serve veto (M14). It
+// only ever turns a hit into a miss (fail toward forwarding). Wiring-time only.
+func (p *Path) SetNegationGuard(on bool) { p.negationGuard = on }
 
 // effectiveTTL returns the per-route TTL for req, falling back to the static
 // configured TTL when no controller is wired (the default).
@@ -193,7 +202,7 @@ var _ cache.Scored = (*Path)(nil)
 // Lookup selects the best candidate for req (cosine-only or hybrid) and returns
 // the stored response when its cosine similarity meets the threshold.
 func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, bool, error) {
-	resp, cos, had, err := p.LookupScored(ctx, req)
+	id, resp, cos, had, c, err := p.bestCandidate(ctx, req)
 	if err != nil || !had {
 		return nil, false, err
 	}
@@ -204,7 +213,32 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 	if cos <= 0 || cos < p.serveThreshold(req) {
 		return nil, false, nil
 	}
+	// Optional negation/antonym veto (M14): a lexical embedder can rank the
+	// semantic OPPOSITE of the query as a near-identical match. If query and
+	// candidate disagree on a polarity token, forward instead of serving. Veto
+	// only — never turns a miss into a hit. Candidate tokens exist in hybrid mode.
+	if p.negationGuard {
+		if negationMismatch(embed.Tokenize(queryText(req)), p.candidateTokens(c, id)) {
+			return nil, false, nil
+		}
+	}
 	return resp, true, nil
+}
+
+// candidateTokens returns the stored query tokens of candidate id (hybrid mode),
+// read under the corpus lock. The returned slice is set once at Store and never
+// mutated, so it is safe to read without copying. Returns nil in cosine-only mode
+// (where no tokens are retained) — the negation guard then can't fire.
+func (p *Path) candidateTokens(c *corpus, id string) []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if dm := c.docs[id]; dm != nil {
+		return dm.tokens
+	}
+	return nil
 }
 
 // LookupScored selects the best candidate for req and returns it with its cosine
@@ -213,6 +247,16 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 // calibrate thresholds. hadCandidate is false on a clean miss (empty namespace,
 // no neighbours, or index/store skew).
 func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, float64, bool, error) {
+	_, resp, cos, had, _, err := p.bestCandidate(ctx, req)
+	return resp, cos, had, err
+}
+
+// bestCandidate selects the best candidate for req and returns its id, response,
+// cosine score, whether one existed, and the owning corpus — WITHOUT applying the
+// serve threshold. It backs both LookupScored (shadow; drops id/corpus) and
+// Lookup (serve; uses them for the negation veto), so the selection logic lives
+// in one place.
+func (p *Path) bestCandidate(ctx context.Context, req *provider.CanonicalRequest) (id string, resp *provider.CanonicalResponse, cosine float64, had bool, c *corpus, err error) {
 	ns := nsKey(req)
 	// Distributed mode (PLAN.md §8): a namespace this instance never wrote to may
 	// still hold vectors stored by a peer. ensureHydrated loads them once, exactly
@@ -220,25 +264,25 @@ func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest)
 	// successful load — so a transient backend error retries later rather than
 	// caching an empty corpus. It is a no-op in single-binary mode.
 	p.ensureHydrated(ctx, ns)
-	c := p.corpus(ns, false)
+	c = p.corpus(ns, false)
 	if c == nil {
-		return nil, 0, false, nil
+		return "", nil, 0, false, nil, nil
 	}
 	qtext := queryText(req)
-	vec, err := p.emb.Embed(qtext)
-	if err != nil {
-		return nil, 0, false, fmt.Errorf("semantic: embed: %w", err)
+	vec, eerr := p.emb.Embed(qtext)
+	if eerr != nil {
+		return "", nil, 0, false, c, fmt.Errorf("semantic: embed: %w", eerr)
 	}
 	cosineHits := c.vec.Search(vec, p.topK)
 	if len(cosineHits) == 0 {
-		return nil, 0, false, nil
+		return "", nil, 0, false, c, nil
 	}
 
-	id, cos := p.selectBest(req, qtext, cosineHits, c)
+	id, cosine = p.selectBest(req, qtext, cosineHits, c)
 
-	raw, ok, err := p.kv.Get(ctx, valueKey(id))
-	if err != nil {
-		return nil, cos, false, fmt.Errorf("semantic: get %q: %w", id, err)
+	raw, ok, gerr := p.kv.Get(ctx, valueKey(id))
+	if gerr != nil {
+		return id, nil, cosine, false, c, fmt.Errorf("semantic: get %q: %w", id, gerr)
 	}
 	if !ok {
 		// Index/store skew: the selected vector's response body is gone (expired
@@ -247,13 +291,13 @@ func (p *Path) LookupScored(ctx context.Context, req *provider.CanonicalRequest)
 		// distributed mode, hydrated-but-expired entries accumulate and degrade the
 		// O(corpus) brute-force search. Then report a miss.
 		p.evict(c, id)
-		return nil, cos, false, nil
+		return id, nil, cosine, false, c, nil
 	}
-	var resp provider.CanonicalResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, cos, false, fmt.Errorf("semantic: unmarshal %q: %w", id, err)
+	var out provider.CanonicalResponse
+	if uerr := json.Unmarshal(raw, &out); uerr != nil {
+		return id, nil, cosine, false, c, fmt.Errorf("semantic: unmarshal %q: %w", id, uerr)
 	}
-	return &resp, cos, true, nil
+	return id, &out, cosine, true, c, nil
 }
 
 // selectBest returns the chosen candidate id and its cosine similarity. In

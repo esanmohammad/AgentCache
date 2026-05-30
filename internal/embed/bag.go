@@ -32,6 +32,10 @@ func NewBag(dim int) *BagEmbedder {
 // Dim returns the embedding dimensionality.
 func (b *BagEmbedder) Dim() int { return b.dim }
 
+// Kind reports the lexical-baseline backend (lets the startup guard recognise it
+// behind the Embedder interface).
+func (b *BagEmbedder) Kind() Kind { return KindBag }
+
 // Embed hashes text's tokens into an L2-normalized vector. Empty/token-less
 // text yields a zero vector (cosine 0 against everything).
 func (b *BagEmbedder) Embed(text string) ([]float32, error) {

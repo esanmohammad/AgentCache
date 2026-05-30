@@ -67,9 +67,22 @@ type Redis struct {
 }
 
 type Embedder struct {
-	Model string `yaml:"model"`
-	Path  string `yaml:"path"`
-	Dim   int    `yaml:"dim"`
+	// Provider selects the backend: "bag" (default, dependency-free lexical
+	// baseline — captures token overlap, NOT meaning) or "onnx" (real MiniLM,
+	// requires building with -tags onnx). An unknown provider fails at boot.
+	Provider string `yaml:"provider,omitempty"`
+	Model    string `yaml:"model"`
+	Path     string `yaml:"path"`
+	Dim      int    `yaml:"dim"`
+	// AllowBagLive must be explicitly true to run the semantic lane LIVE on the
+	// bag baseline. Otherwise a live semantic default is demoted to shadow at boot
+	// (paraphrases miss and lexical negations can false-hit on the baseline).
+	AllowBagLive bool `yaml:"allow_bag_live,omitempty"`
+	// Reserved for a future remote embedder backend (not implemented yet).
+	Endpoint  string   `yaml:"endpoint,omitempty"`
+	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
+	Timeout   Duration `yaml:"timeout,omitempty"`
+	Normalize bool     `yaml:"normalize,omitempty"`
 }
 
 type Cost struct {
@@ -101,6 +114,10 @@ type RouteCfg struct {
 	GeminiMinExplicit int      `yaml:"gemini_min_explicit_tokens,omitempty"`
 	Threshold         float64  `yaml:"threshold,omitempty"`
 	Hybrid            Hybrid   `yaml:"hybrid,omitempty"`
+	// NegationGuard enables the default-off antonym/negation serve veto on the
+	// semantic lane (turns a hit into a miss when query and candidate differ in a
+	// negation/antonym token). Read by routes.semantic only.
+	NegationGuard bool `yaml:"negation_guard,omitempty"`
 }
 
 type Hybrid struct {
@@ -245,7 +262,7 @@ func Default() Config {
 			MaxUpstreamConcurrency: 0, // unlimited
 		},
 		Storage:  Storage{L2: L2{Driver: "bbolt", Path: "./agentcache.db"}, Redis: Redis{Distributed: false}},
-		Embedder: Embedder{Model: "all-MiniLM-L6-v2", Path: "./models/minilm.onnx", Dim: 384},
+		Embedder: Embedder{Provider: "bag", Model: "all-MiniLM-L6-v2", Path: "./models/minilm.onnx", Dim: 384},
 		Cost:     Cost{PricesPath: "./model_prices.json", Refresh: Duration(24 * time.Hour)},
 		Providers: map[string]Provider{
 			"openai-chat":      {Upstream: "https://api.openai.com"},

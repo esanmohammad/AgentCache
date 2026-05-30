@@ -28,9 +28,16 @@ storage:
     distributed: false # opt-in multi-instance mode (shared L2 + pub/sub)
 
 embedder:
-  model: all-MiniLM-L6-v2
-  path: ./models/minilm.onnx
+  # provider: bag (default) is the dependency-free lexical baseline (token
+  # overlap, NOT meaning). provider: onnx runs real all-MiniLM-L6-v2 but requires
+  # building with -tags onnx (cgo + onnxruntime shared lib + the model at `path`).
+  provider: bag # bag | onnx
+  model: all-MiniLM-L6-v2 # advisory; used by the onnx backend, ignored by bag
+  path: ./models/minilm.onnx # model file for the onnx backend
   dim: 384
+  # Refuse-by-default safety: running semantic LIVE on the bag baseline is unsafe
+  # (paraphrases miss; a one-token negation can false-hit). Set true to override.
+  allow_bag_live: false
 
 cost:
   prices_path: ./model_prices.json
@@ -65,6 +72,8 @@ routes:
     mode: shadow # promote to live once thresholds are learned
     threshold: 0.95
     ttl: 30m
+    negation_guard: false # default-off serve veto: never serve a polarity-inverted
+    # candidate ("approve" vs "deny", "safe" vs "not safe"). Only turns a hit into a miss.
     hybrid:
       bm25: true
       rrf: true

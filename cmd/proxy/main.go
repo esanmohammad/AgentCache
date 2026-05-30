@@ -46,8 +46,13 @@ func main() {
 	}
 	// Boot capability self-check (M13): warn loudly when config advertises a
 	// capability the binary does not provide (e.g. an ONNX model path while the
-	// bag baseline is in use). "bag" is the only embedder built today.
-	for _, msg := range config.Warnings(cfg, "bag") {
+	// bag baseline is in use). The effective embedder defaults to "bag"; a
+	// provider=onnx that the build can't satisfy fails hard in buildServer below.
+	embedderName := cfg.Embedder.Provider
+	if embedderName == "" {
+		embedderName = "bag"
+	}
+	for _, msg := range config.Warnings(cfg, embedderName) {
 		log.Warn("config capability check", "warning", msg)
 	}
 
@@ -145,8 +150,30 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	if dim <= 0 {
 		dim = 384
 	}
-	emb := embed.NewBag(dim)
-	newIndex := func() store.VectorIndex { return store.NewBrute(dim) }
+	emb, eerr := embed.New(embed.Config{
+		Provider:  embed.Kind(cfg.Embedder.Provider),
+		Model:     cfg.Embedder.Model,
+		Path:      cfg.Embedder.Path,
+		Dim:       dim,
+		Endpoint:  cfg.Embedder.Endpoint,
+		APIKeyEnv: cfg.Embedder.APIKeyEnv,
+		Timeout:   cfg.Embedder.Timeout.D(),
+		Normalize: cfg.Embedder.Normalize,
+	})
+	if eerr != nil {
+		// A misconfigured embedder must not boot a silently-broken cache.
+		cancelDist()
+		l1.Close()
+		return nil, nil, nil, fmt.Errorf("init embedder: %w", eerr)
+	}
+	// Size the vector index from the embedder's TRUE dim, not the config, so a
+	// backend whose dimensionality differs from cfg.Embedder.Dim can't silently
+	// drop every vector (store.Brute drops wrong-length vectors).
+	idxDim := emb.Dim()
+	if cfg.Embedder.Dim > 0 && idxDim != cfg.Embedder.Dim {
+		log.Warn("embedder dim differs from config; using the embedder's", "embedder_dim", idxDim, "config_dim", cfg.Embedder.Dim)
+	}
+	newIndex := func() store.VectorIndex { return store.NewBrute(idxDim) }
 	semThreshold := cfg.Routes.Semantic.Threshold
 	semTTL := cfg.Routes.Semantic.TTL.D()
 
@@ -167,6 +194,16 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		cache.PathTool:     cache.Mode(string(cfg.Routes.Tool.Mode)),
 		cache.PathSemantic: cache.Mode(string(cfg.Routes.Semantic.Mode)),
 	})
+	// Refuse to serve the semantic lane LIVE on the lexical bag baseline unless
+	// explicitly allowed (M14): paraphrases miss and a one-token negation can
+	// false-hit, so a live serve off the baseline is unsafe. Demotes to shadow.
+	enforceEmbedderSafety(emb, modesReg, cfg.Embedder.AllowBagLive, log)
+	// Optional negation/antonym serve veto (M14, default off).
+	if cfg.Routes.Semantic.NegationGuard {
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			sp.SetNegationGuard(true)
+		}
+	}
 	cls := classifier.New(modesReg)
 	group := coalesce.New()
 
