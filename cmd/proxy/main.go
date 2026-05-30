@@ -21,6 +21,7 @@ import (
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/semantic"
 	"agentcache/internal/cache/tool"
+	"agentcache/internal/cache/validity"
 	"agentcache/internal/classifier"
 	"agentcache/internal/config"
 	"agentcache/internal/cost"
@@ -100,6 +101,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		}
 		bus = store.NewRedisBus(rkv.Client())
 		dist := store.NewDistributed(l1, rkv, bus)
+		dist.SetInvalidateOnOverwrite(cfg.Storage.Redis.InvalidateOnOverwrite)
 		if lerr := dist.Listen(ctx); lerr != nil {
 			cancelDist()
 			_ = bus.Close()
@@ -315,6 +317,15 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 				metrics.PriceReloads.WithLabelValues("ok").Inc()
 			})
 	}
+	// Cacheability gate (M15): forward-but-don't-cache truncated/refused/empty/
+	// soft-error-as-200 responses so one bad answer can't poison the cache.
+	// Default-on; nil gate (validity.enabled=false) = pre-M15 behavior.
+	if cfg.Validity.Enabled {
+		h.SetCacheGate(validity.New(
+			cfg.Validity.RejectEmptyContent, cfg.Validity.RejectTruncated,
+			cfg.Validity.RejectSafety, cfg.Validity.RejectSoftError))
+	}
+
 	// Dashboard stats collector (PLAN.md §13): in-memory hit-rate/$-saved aggregate.
 	stats := dashboard.NewStats(200)
 	h.SetObservers(stats, costEngine)

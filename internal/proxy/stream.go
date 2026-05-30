@@ -203,17 +203,30 @@ func (h *Handler) handleStream(
 		cr.CreatedUnix = time.Now().Unix()
 	}
 	cr.StreamMediaType = upstreamCT
+	// Cacheability gate (M15): the client already received the full live stream via
+	// the tee; only the decision to STORE is gated. A truncated/refused/empty/
+	// soft-error stream is forwarded but not cached.
+	cacheable, reason := true, ""
+	if h.gate != nil {
+		cacheable, reason = h.gate.Cacheable(cr)
+	}
 	// Populate the cache on any non-off lane (shadow included). Serving is gated
 	// to live mode by the lookup block above. The replay path reconstructs the
 	// stream from the canonical form via EncodeStream, so the original wire chunks
 	// need not be retained.
-	if p != nil && dec.Mode != cache.ModeOff {
+	if cacheable && p != nil && dec.Mode != cache.ModeOff {
 		if serr := p.Store(r.Context(), req, cr); serr != nil {
 			h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
 		}
 	}
-	h.observe(start, string(dec.Path), provLabel, "miss")
-	h.account(req.Tenant, string(dec.Path), provLabel, "miss", nil)
+	if cacheable {
+		h.observe(start, string(dec.Path), provLabel, "miss")
+		h.account(req.Tenant, string(dec.Path), provLabel, "miss", nil)
+	} else {
+		h.metrics.Uncacheable.WithLabelValues(reason).Inc()
+		h.observe(start, string(dec.Path), provLabel, "uncacheable")
+		h.account(req.Tenant, string(dec.Path), provLabel, "uncacheable", nil)
+	}
 }
 
 // replayStream writes resp to the client as a synthetic, provider-correct SSE

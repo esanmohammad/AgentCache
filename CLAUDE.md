@@ -157,25 +157,31 @@ and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
 from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
 `bench/LIVE_REPORT.md`.
 
-**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far:** M11 (graceful
-shutdown, server timeouts, `/readyz`, body cap, in-flight + upstream limits — all
-default-off), M12 (adaptive TTL wired into the tool & semantic store path,
-`learning.adaptive_ttl`, default off), M13 (cost-price refresh ticker, runtime
-proxy-key mint/revoke at `/api/keys` in proxy_keys mode, strict-unknown-key config
-validation, boot self-check + a docs honesty pass).
+**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far (Phase 0 + 1):**
+M11 (graceful shutdown, server timeouts, `/readyz`, body cap, in-flight + upstream
+limits — all default-off), M12 (adaptive TTL wired into the tool & semantic store
+path, `learning.adaptive_ttl`, default off), M13 (cost-price refresh ticker,
+runtime proxy-key mint/revoke at `/api/keys` in proxy_keys mode, strict-unknown-key
+config validation, boot self-check + a docs honesty pass), M14 (embedder factory
++ ONNX MiniLM backend behind `//go:build onnx` + bag-live refusal guard + optional
+negation/antonym serve veto — default build stays pure-Go), M15 (cacheability gate:
+forward-but-don't-cache truncated/refused/empty/soft-error-200 responses, default
+on; opt-in distributed same-key overwrite invalidation).
 
 **Known roadmap gaps (what the docs must NOT overstate):**
-- The shipped semantic embedder is the **lexical bag-of-words baseline**
-  (`embed.NewBag`), not a real model — paraphrase matching is limited; ONNX/remote
-  is M14. Semantic ships in `shadow` by default.
+- The DEFAULT build's semantic embedder is still the **lexical bag-of-words
+  baseline** (`embed.NewBag`) — paraphrase matching is limited and semantic ships
+  in `shadow`. A real model (ONNX MiniLM) is selectable via `embedder.provider:
+  onnx` but requires `go build -tags onnx` (cgo + onnxruntime + a model); that
+  tagged backend (`internal/embed/onnx*.go`) is **not compiled in CI/dev here** —
+  validate the `onnxruntime_go` API on first tagged build.
 - The **prefix lane is detection-only**: all `InjectPrefixCache` are no-ops and the
   detector is unwired; native-cache injection is M16. (`routes.prefix.mode=live`
   triggers a boot self-check warning today.)
-- Not yet built: cacheability gate (M15), durable/cluster control plane (M17),
-  encryption-at-rest / PII redaction / purge API / in-binary TLS (M18),
-  tracing/audit (M19), quota+sampling-budget hardening (M20), benchmark credibility
-  (M21). See PLAN_V2 §6 for cross-cutting backstops (CI deps-purity, cache-format
-  versioning, etc.).
+- Not yet built: durable/cluster control plane (M17), encryption-at-rest / PII
+  redaction / purge API / in-binary TLS (M18), tracing/audit (M19),
+  quota+sampling-budget hardening (M20), benchmark credibility (M21). See PLAN_V2
+  §6 for cross-cutting backstops (CI deps-purity, cache-format versioning, etc.).
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a

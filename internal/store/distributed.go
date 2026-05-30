@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -119,6 +120,12 @@ type Distributed struct {
 	tiered *Tiered
 	l1     KV
 	bus    Bus
+	// invalidateOnOverwrite, when true, broadcasts an invalidation when a Set
+	// rewrites an existing key with DIFFERENT bytes, so peers drop their now-stale
+	// L1 copy. Off by default: cache keys are content-deterministic, so the only
+	// at-risk case is a deliberate same-key content change (e.g. a future TTL
+	// refresh that also rewrites the body). See SetInvalidateOnOverwrite.
+	invalidateOnOverwrite bool
 }
 
 var _ KV = (*Distributed)(nil)
@@ -129,14 +136,38 @@ func NewDistributed(l1, sharedL2 KV, bus Bus) *Distributed {
 	return &Distributed{tiered: NewTiered(l1, sharedL2), l1: l1, bus: bus}
 }
 
+// SetInvalidateOnOverwrite toggles the opt-in same-key overwrite broadcast (M15).
+// Wiring-time only. Default off keeps Sets non-broadcasting (the documented
+// content-deterministic-key behavior) and leaves existing distributed tests
+// unchanged.
+func (d *Distributed) SetInvalidateOnOverwrite(on bool) { d.invalidateOnOverwrite = on }
+
 // Get returns the value from L1, falling back to the shared L2.
 func (d *Distributed) Get(ctx context.Context, key string) ([]byte, bool, error) {
 	return d.tiered.Get(ctx, key)
 }
 
-// Set writes through to the shared L2 and the local L1.
+// Set writes through to the shared L2 and the local L1. When
+// invalidateOnOverwrite is on and the key already held DIFFERENT bytes, it
+// broadcasts an invalidation after the write so peers re-fetch the new value from
+// L2 instead of serving a stale L1 copy.
 func (d *Distributed) Set(ctx context.Context, key string, val []byte, ttl time.Duration) error {
-	return d.tiered.Set(ctx, key, val, ttl)
+	var changed bool
+	if d.invalidateOnOverwrite {
+		if old, ok, gerr := d.tiered.Get(ctx, key); gerr == nil && ok && !bytes.Equal(old, val) {
+			changed = true
+		}
+	}
+	if err := d.tiered.Set(ctx, key, val, ttl); err != nil {
+		return err
+	}
+	if changed {
+		// Best-effort: peers drop their stale L1 and re-read the new bytes from L2.
+		// The writer's own L1 is already refreshed by the Set above; receiving its
+		// own broadcast just re-deletes-then-refetches, which is harmless.
+		_ = d.bus.Publish(ctx, invalidateChannel, key)
+	}
+	return nil
 }
 
 // Del removes key from both tiers and broadcasts the deletion so every other

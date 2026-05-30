@@ -50,6 +50,9 @@ type Metrics struct {
 	// PriceReloads counts model-price reloads by result (ok|error); a signal that
 	// the cost-refresh ticker is alive and whether reloads succeed.
 	PriceReloads *prometheus.CounterVec
+	// Uncacheable counts responses forwarded-but-not-stored by the validity gate,
+	// labelled by reason (empty_content|truncated|safety|soft_error).
+	Uncacheable *prometheus.CounterVec
 
 	reg *prometheus.Registry
 }
@@ -110,6 +113,10 @@ func NewMetrics() *Metrics {
 			Name: "price_reloads_total",
 			Help: "Model price reloads, labelled by result (ok|error).",
 		}, []string{"result"}),
+		Uncacheable: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "uncacheable_total",
+			Help: "Responses forwarded but not cached by the validity gate, by reason.",
+		}, []string{"reason"}),
 		reg: reg,
 	}
 
@@ -125,6 +132,7 @@ func NewMetrics() *Metrics {
 		m.InFlight,
 		m.RejectedInFlight,
 		m.PriceReloads,
+		m.Uncacheable,
 	)
 
 	return m

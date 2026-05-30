@@ -20,6 +20,7 @@ import (
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/keying"
+	"agentcache/internal/cache/validity"
 	"agentcache/internal/classifier"
 	"agentcache/internal/cost"
 	"agentcache/internal/dashboard"
@@ -56,6 +57,9 @@ type Handler struct {
 	inFlightSem chan struct{}
 	// upstreamSem bounds concurrent upstream round-trips (nil = unlimited).
 	upstreamSem chan struct{}
+	// gate, when set, rejects unsafe-to-cache responses before Store (M15). nil =
+	// no gating (everything parseable is cached, the pre-M15 behavior).
+	gate *validity.Gate
 }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
@@ -162,6 +166,12 @@ func (r *releaseOnClose) Close() error {
 	r.once.Do(r.release)
 	return r.ReadCloser.Close()
 }
+
+// SetCacheGate installs the cacheability gate (M15). With it set, a response the
+// gate rejects (truncated, refused, empty, or a soft-error-as-200) is forwarded
+// to the client but NOT stored — so a bad answer can't poison the cache. nil (the
+// default) caches every parseable 2xx, preserving pre-M15 behavior. Wiring-time.
+func (h *Handler) SetCacheGate(g *validity.Gate) { h.gate = g }
 
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
 func New(reg *provider.Registry, cls *classifier.Classifier,
@@ -490,10 +500,17 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			}
 		}
 
+		// Cacheability gate (M15): a truncated / refused / empty / soft-error-as-200
+		// response is unsafe to replay for a full TTL. When the gate rejects it, the
+		// client still receives this fresh upstream answer, but it is NOT stored.
+		cacheable, reason := true, ""
+		if h.gate != nil {
+			cacheable, reason = h.gate.Cacheable(resp)
+		}
 		// Populate the cache on any non-off lane (shadow included, so a lane can
 		// build its corpus before being promoted to live). Serving is still
 		// gated to live mode by the lookup block above.
-		if p != nil && dec.Mode != cache.ModeOff {
+		if cacheable && p != nil && dec.Mode != cache.ModeOff {
 			if serr := p.Store(r.Context(), req, resp); serr != nil {
 				h.log.Warn("cache store failed", "path", dec.Path, "err", serr)
 			}
@@ -501,8 +518,14 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-AgentCache", "miss")
 		_, _ = w.Write(resp.Raw)
-		h.observe(start, string(dec.Path), provLabel, "miss")
-		h.account(tenant, string(dec.Path), provLabel, "miss", nil)
+		if cacheable {
+			h.observe(start, string(dec.Path), provLabel, "miss")
+			h.account(tenant, string(dec.Path), provLabel, "miss", nil)
+		} else {
+			h.metrics.Uncacheable.WithLabelValues(reason).Inc()
+			h.observe(start, string(dec.Path), provLabel, "uncacheable")
+			h.account(tenant, string(dec.Path), provLabel, "uncacheable", nil)
+		}
 	}
 }
 

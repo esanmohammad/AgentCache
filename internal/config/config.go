@@ -26,6 +26,19 @@ type Config struct {
 	Auth          Auth                `yaml:"auth"`
 	Tenancy       Tenancy             `yaml:"tenancy"`
 	Dashboard     Dashboard           `yaml:"dashboard"`
+	Validity      Validity            `yaml:"validity"`
+}
+
+// Validity configures the cacheability gate (M15): which successful upstream
+// responses are unsafe to cache and must be forwarded uncached. Defaults are all
+// on — they reject responses that are demonstrably wrong to replay, and the
+// failure mode is forward-uncached (safe).
+type Validity struct {
+	Enabled            bool `yaml:"enabled"`
+	RejectEmptyContent bool `yaml:"reject_empty_content"`
+	RejectTruncated    bool `yaml:"reject_truncated"`
+	RejectSafety       bool `yaml:"reject_safety"`
+	RejectSoftError    bool `yaml:"reject_soft_error"`
 }
 
 type Server struct {
@@ -64,6 +77,11 @@ type L2 struct {
 type Redis struct {
 	Addr        string `yaml:"addr"`
 	Distributed bool   `yaml:"distributed"`
+	// InvalidateOnOverwrite broadcasts an invalidation when a Set rewrites an
+	// existing key with different bytes, so peers drop their stale L1 (M15).
+	// Default off — cache keys are content-deterministic, so this only matters for
+	// a deliberate same-key content change.
+	InvalidateOnOverwrite bool `yaml:"invalidate_on_overwrite,omitempty"`
 }
 
 type Embedder struct {
@@ -296,6 +314,10 @@ func Default() Config {
 		Auth:      Auth{Mode: "passthrough"},
 		Tenancy:   Tenancy{NamespaceCache: true},
 		Dashboard: Dashboard{Enabled: true, Path: "/_ac", Auth: true},
+		Validity: Validity{
+			Enabled: true, RejectEmptyContent: true, RejectTruncated: true,
+			RejectSafety: true, RejectSoftError: true,
+		},
 	}
 }
 

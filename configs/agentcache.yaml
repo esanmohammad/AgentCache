@@ -79,6 +79,16 @@ routes:
       rrf: true
       reranker: feature
 
+# Cacheability gate (M15): never CACHE a response that is unsafe to replay for a
+# full TTL — it is forwarded to the client uncached instead. Defaults all on
+# (the failure mode is forward-uncached, which is safe).
+validity:
+  enabled: true
+  reject_empty_content: true # empty / whitespace-only completions
+  reject_truncated: true # stop_reason == length (partial answer)
+  reject_safety: true # stop_reason == safety (a prompt-specific refusal)
+  reject_soft_error: true # HTTP-200 bodies wrapping a top-level error/blockReason
+
 patterns:
   reasoning_normalize: true
   tool_selection:
