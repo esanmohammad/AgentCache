@@ -256,14 +256,20 @@ into **every** credential slot the client used.
 By default that registry is in-process and amnesiac (a drift demotion or
 kill-switch is lost on restart and is per-pod in a cluster). With
 `control_plane.durable` (M17, off by default) the registry gains a
-`cache.ControlPlane` seam: every mutation is persisted to L2 under a single
-`acmode:state` snapshot and replayed at boot via `Hydrate` (overlaying — and
-winning over — config-live defaults), and with `storage.redis.distributed` it also
-broadcasts per-route deltas on the `agentcache.modes` bus channel, which peers
-replay locally via `ApplyRemote` (no echo loop). Each entry keeps its full
-`(path, provider, tenant)` triple, so isolation holds across persistence and
-propagation. `internal/controlplane` implements it; the cache package stays
-backend-free behind the seam.
+`cache.ControlPlane` seam: every mutation is persisted to L2 under its own
+**per-route versioned key** (`acmode:r:<triple>` / `acmode:d:<path>`, M24) and
+replayed at boot via `Hydrate` (overlaying — and winning over — config-live
+defaults), and with `storage.redis.distributed` it also broadcasts per-route deltas
+on the `agentcache.modes` bus channel, which peers replay locally via `ApplyRemote`
+(no echo loop). M24 makes it converge: every `ModeEvent` carries a `(Ver, Origin)`
+logical version (a per-route Lamport counter + node-id tiebreak), and both the
+in-memory apply and the durable write version-gate — a late older delta is dropped,
+and same-route writes converge to the greatest version (atomic on shared Redis via
+`store.VersionedKV.SetIfNewer`, else a `cp.mu` read-compare-write). This is strong
+eventual consistency (an LWW-register CRDT), not a replicated-log consensus. Each
+entry keeps its full `(path, provider, tenant)` triple, so isolation holds across
+persistence and propagation. `internal/controlplane` implements it; the cache
+package stays backend-free behind the seam.
 
 ---
 

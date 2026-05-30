@@ -94,17 +94,47 @@ distributed branch). The password is never logged.
 
 ---
 
-## 5. Distributed bring-up (M9 / M15 / M17)
+## 5. Distributed bring-up (M9 / M15 / M17 / M24)
 
 1. Stand up Redis; set `storage.redis.addr` and `storage.redis.distributed: true`.
 2. Optionally harden it: `storage.redis.{password,tls}` (§4).
 3. For a durable, cluster-global control plane add `control_plane.durable: true`
-   (drift demotions / dashboard kill-switches persist and propagate). Propagation is
-   best-effort eventual consistency — durable state is authoritative on restart; a
-   drift demote converges (all nodes demote to the same value); a concurrent
-   *conflicting* operator write to one route may need the next write or a restart to
-   fully converge.
+   (drift demotions / dashboard kill-switches persist and propagate). M24 makes it
+   converge via a per-route logical version (an LWW-register CRDT): each route is
+   persisted under its own versioned key (`acmode:r:` / `acmode:d:`) and a write is
+   applied only if its `(version, node-id)` supersedes what is stored — atomically on
+   shared Redis (`SetIfNewer`). A late-arriving older delta is dropped, and same-route
+   writes converge to the greatest version on every node. This is strong eventual
+   consistency, **not linearizable consensus**: two *truly-concurrent conflicting*
+   operator writes to one route resolve by last-writer-wins (the lower version is
+   discarded), not merged — durable state is still authoritative on restart.
+   - **To reset modes to the config file**, point at a fresh bbolt path or clear the
+     `acmode:r:` / `acmode:d:` keys in Redis (the persisted state, not the config, is
+     authoritative while it exists). M24 changed the on-disk scheme from the old
+     single `acmode:state` snapshot to per-route keys; an in-place upgrade does NOT
+     migrate the old key, so durable mode state re-seeds from config on the first M24
+     boot — re-apply any runtime demotion/kill-switch via the dashboard.
 4. `/readyz` PINGs Redis in distributed mode; gate your load balancer on it.
+
+---
+
+## 5b. Gemini explicit cachedContent (M23, default off)
+
+The prefix lane can create a Gemini **explicit** `cachedContents` resource for a
+stable system-instruction + tools prefix and reference it on later requests
+(stripping system+tools from the outbound body), saving repeated input tokens.
+
+1. It is **billable** (Gemini charges for cached-content storage) and makes outbound
+   API calls, so it is OFF by default. Enable with `routes.prefix.gemini_explicit_cache:
+   true` **and** `routes.prefix.mode: live`. Tune `routes.prefix.gemini_cache_ttl`.
+2. Creation is asynchronous and **fail-open**: a request proceeds normally until a
+   resource is ready; a create/reference failure just forgoes the optimization. A
+   server-side resource drop self-heals (the next request recreates it).
+3. Isolation: each resource is created with the **caller's own** upstream credential
+   and tracked tenant-first, so it is never referenced for another tenant. The
+   credential is never logged.
+4. The lane never serves from cache and never changes the cache key. Validate the
+   exact cachedContents field semantics against the live Gemini API on first use.
 
 ---
 

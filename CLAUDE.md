@@ -157,6 +157,19 @@ and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
 from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
 `bench/LIVE_REPORT.md`.
 
+**The four prior roadmap gaps are now closed (M23 + M24 + the tagged-backend
+hardening):** M23 (Gemini EXPLICIT `cachedContent` lane — `internal/gemcache`
+async off-hot-path manager + adapter `BuildCachedContent`/`InjectCachedContent`,
+default-off/on-when-configured via `routes.prefix.gemini_explicit_cache`,
+tenant-isolated, fail-open on BOTH create and reference sides, credential never
+logged), M24 (control-plane versioned convergence — a per-route Lamport version +
+node-id tiebreak makes `cache.Modes` an LWW-register CRDT; `ApplyRemote`/`Hydrate`
+version-gate so a late older delta is dropped; persistence is per-route versioned
+keys with an atomic Redis `SetIfNewer` CAS / `cp.mu` RCW fallback — strong eventual
+consistency, not full Raft), the ONNX backend gated as a real `-tags onnx`
+build+unit-test in CI (it compiles with no native lib; only model inference needs
+the lib+model at runtime), and OTel confirmed building+testing under `-tags otel`.
+
 **Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) is COMPLETE — M11–M22 all done
 (Phase 0 + 1 + 1b + 2 + the M22 backstops):**
 M19 (observability, all default-off: request correlation — chi `RequestID` →
@@ -211,41 +224,50 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
   baseline** (`embed.NewBag`) — paraphrase matching is limited and semantic ships
   in `shadow`. A real model (ONNX MiniLM) is selectable via `embedder.provider:
-  onnx` but requires `go build -tags onnx` (cgo + onnxruntime + a model); that
-  tagged backend (`internal/embed/onnx*.go`) is **not compiled in CI/dev here** —
-  validate the `onnxruntime_go` API on first tagged build.
+  onnx`. The tagged backend (`internal/embed/onnx*.go`) **compiles** with no native
+  lib (`onnxruntime_go` dlopen-loads at runtime), so `go build -tags onnx ./...` is
+  a BLOCKING CI gate and the pure-Go core (WordPiece tokenizer + masked-mean-pool)
+  is unit-tested under the tag. Only actual model INFERENCE needs cgo + a
+  `libonnxruntime` shared lib + a MiniLM model at RUNTIME — not provisioned here, so
+  the bench MEASURED recall test is not run in CI. The default build stays pure-Go.
 - The **prefix lane is an assist lane, wired (M16)**: the detector is wired into the
   non-stream path (`handler.SetPrefixDetector`), and on a confirmed prefix the
   Anthropic adapter splices a real `cache_control` breakpoint into the **outbound
-  body only** (never the keying `req`). OpenAI/Gemini `InjectPrefixCache` are
-  deliberate no-ops (their prefix caching is automatic) — a `prefix_confirmed ≫
-  prefix_injected` metric gap is expected, not a bug. The prefix lane never serves
-  from cache. **Explicit Gemini `cachedContent` is NOT built** (synchronous remote
-  resource lifecycle on the hot path is unsafe; deferred — still roadmap).
-- The **control plane is durable + cluster-global when enabled (M17)**: with
-  `control_plane.durable`, drift demotions and dashboard kill-switches persist to L2
-  and replay at boot (`Hydrate`), winning over config-live defaults; with
-  `storage.redis.distributed` they also propagate cluster-wide. Default off
-  (in-memory). NOTE: once durable state exists, the persisted snapshot — not the
-  config file — is authoritative for modes. Cluster propagation is best-effort
-  eventual consistency (no consensus layer; concurrent conflicting cross-node writes
-  to one route may transiently diverge until the next write/restart — drift demotes
-  converge safely; durable state is authoritative on restart). The bag-baseline
-  serve veto (`semantic.Path.SetRefuseLiveServe`, the M22.6 serve-time gate) now
-  refuses live semantic on the bag baseline regardless of any mode flip — so a
-  hydrated/broadcast live-semantic override can NOT re-enable unsafe serving.
-- Still roadmap (genuinely NOT built): explicit Gemini `cachedContent` (M16
-  follow-on — synchronous remote-resource lifecycle on the hot path is unsafe), and
-  the durable cluster-CONSENSUS layer the M17 best-effort propagation lacks
-  (concurrent conflicting cross-node writes to one route may transiently diverge).
-  The **OTel tracing** and **ONNX embedder** backends compile only under their build
-  tags (`otel` / `onnx`) and are NOT exercised by the default dev/CI gate — validate
-  the pinned otel SDK / `onnxruntime_go` API on the first tagged build (otel is
-  cache-validated to compile+run; onnx still needs cgo + libonnxruntime + a model).
-  The default `go list -deps` is asserted otel/onnx-free by the M22.1 CI deps-purity
-  job. The M22.9 embedder-identity hydration guard is a misconfiguration backstop
-  (heterogeneous same-dim/different-model cluster); correctly-configured peers share
-  one identity.
+  body only** (never the keying `req`). OpenAI/Gemini IMPLICIT prefix caching is
+  automatic upstream, so their `InjectPrefixCache` are no-ops (a `prefix_confirmed ≫
+  prefix_injected` gap is expected). Gemini **EXPLICIT `cachedContent` IS built
+  (M23)** — `internal/gemcache` creates a `cachedContents` resource OFF the hot path
+  for the request's system+tools and references it on later requests (system+tools
+  stripped from the outbound body only; keying unchanged; never serves from cache).
+  Default OFF / on-when-configured (`routes.prefix.gemini_explicit_cache`, billable);
+  tenant-isolated; fail-open on both create and reference (a server-side resource
+  drop self-heals via `Manager.Invalidate`). Validate the exact cachedContents field
+  semantics against the live Gemini API on first real use.
+- The **control plane is durable + cluster-global + convergent when enabled
+  (M17 + M24)**: with `control_plane.durable`, drift demotions and dashboard
+  kill-switches persist (per-route versioned keys `acmode:r:`/`acmode:d:`) and replay
+  at boot (`Hydrate`), winning over config-live defaults; with
+  `storage.redis.distributed` they propagate cluster-wide. M24 made it an
+  LWW-register CRDT: every `ModeEvent` carries a `(Ver, Origin)` logical version, the
+  in-memory apply and the durable write both version-gate, so a late OLDER delta is
+  dropped and same-route writes converge to the greatest version (atomic on shared
+  Redis via `store.VersionedKV.SetIfNewer`, else a `cp.mu` read-compare-write).
+  Default off (in-memory). NOTE: with durable state the persisted state — not the
+  config file — is authoritative for modes. The bag-baseline serve veto
+  (`semantic.Path.SetRefuseLiveServe`, M22.6) still refuses live semantic on the bag
+  baseline regardless of any mode flip, so a hydrated/broadcast override can NOT
+  re-enable unsafe serving.
+- Still genuinely out of scope (honest residuals, NOT bugs): the control plane is
+  strong-eventual-consistency, **not linearizable consensus** — truly-concurrent
+  conflicting writes to one route are RESOLVED by last-writer-wins (the lower version
+  is discarded by design), not totally-ordered; a replicated-log consensus layer
+  (Raft) remains out of scope. ONNX model **inference** needs a native lib + model at
+  runtime (the tagged build + tokenizer/pooling unit tests run in CI, but not a real
+  inference). **OTel tracing** compiles + tests only under `-tags otel` (cache-
+  validated to build+run); the default `go list -deps` is asserted otel/onnx-free by
+  the M22.1 CI deps-purity job. M23's cachedContents field semantics are unvalidated
+  against the live Gemini API. The M22.9 embedder-identity hydration guard is a
+  misconfiguration backstop; correctly-configured peers share one identity.
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a
