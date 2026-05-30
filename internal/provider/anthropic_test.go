@@ -515,20 +515,25 @@ func TestAnthropicEncodeStreamRoundTrips(t *testing.T) {
 	}
 }
 
-func TestAnthropicInjectPrefixCacheReturnsRaw(t *testing.T) {
-	raw := []byte(`{"model":"claude-3-5-sonnet-20241022","messages":[]}`)
+// TestAnthropicInjectPrefixCacheGuards covers the no-op guards: nil req, a
+// non-positive boundary (no stable prefix yet), and an empty Raw all forward the
+// body unchanged without attempting injection.
+func TestAnthropicInjectPrefixCacheGuards(t *testing.T) {
+	raw := []byte(`{"model":"claude-3-5-sonnet-20241022","system":"you are helpful","messages":[]}`)
 	req := &CanonicalRequest{Raw: raw}
 
-	// boundary > 0: returns raw (placeholder until native cache_control splicing).
-	if got := NewAnthropic("").InjectPrefixCache(req, 3); string(got) != string(raw) {
-		t.Errorf("InjectPrefixCache(boundary>0): got %s, want raw passthrough", got)
+	if NewAnthropic("").InjectPrefixCache(nil, 1) != nil {
+		t.Errorf("InjectPrefixCache(nil): expected nil")
 	}
-	// boundary <= 0: explicit no-op, returns raw.
 	if got := NewAnthropic("").InjectPrefixCache(req, 0); string(got) != string(raw) {
 		t.Errorf("InjectPrefixCache(boundary=0): got %s, want raw passthrough", got)
 	}
-	if NewAnthropic("").InjectPrefixCache(nil, 1) != nil {
-		t.Errorf("InjectPrefixCache(nil): expected nil")
+	if got := NewAnthropic("").InjectPrefixCache(req, -5); string(got) != string(raw) {
+		t.Errorf("InjectPrefixCache(boundary<0): got %s, want raw passthrough", got)
+	}
+	empty := &CanonicalRequest{Raw: nil}
+	if got := NewAnthropic("").InjectPrefixCache(empty, 9); got != nil {
+		t.Errorf("InjectPrefixCache(empty Raw): got %s, want nil/raw", got)
 	}
 }
 

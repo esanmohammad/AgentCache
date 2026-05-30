@@ -53,6 +53,14 @@ type Metrics struct {
 	// Uncacheable counts responses forwarded-but-not-stored by the validity gate,
 	// labelled by reason (empty_content|truncated|safety|soft_error).
 	Uncacheable *prometheus.CounterVec
+	// PrefixConfirmed counts requests where the prefix detector confirmed a stable
+	// common prefix (Pattern 1), labelled by provider.
+	PrefixConfirmed *prometheus.CounterVec
+	// PrefixInjected counts requests where a native prefix-cache marker was actually
+	// spliced into the outbound body, labelled by provider. PrefixInjected stays far
+	// below PrefixConfirmed for OpenAI/Gemini by design — their prefix caching is
+	// automatic, so the adapter injects nothing and only Anthropic is rewritten.
+	PrefixInjected *prometheus.CounterVec
 
 	reg *prometheus.Registry
 }
@@ -117,6 +125,14 @@ func NewMetrics() *Metrics {
 			Name: "uncacheable_total",
 			Help: "Responses forwarded but not cached by the validity gate, by reason.",
 		}, []string{"reason"}),
+		PrefixConfirmed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "prefix_confirmed_total",
+			Help: "Requests where a stable common prefix was confirmed (Pattern 1), by provider.",
+		}, []string{"provider"}),
+		PrefixInjected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "prefix_injected_total",
+			Help: "Requests where a native prefix-cache marker was spliced into the outbound body, by provider.",
+		}, []string{"provider"}),
 		reg: reg,
 	}
 
@@ -133,6 +149,8 @@ func NewMetrics() *Metrics {
 		m.RejectedInFlight,
 		m.PriceReloads,
 		m.Uncacheable,
+		m.PrefixConfirmed,
+		m.PrefixInjected,
 	)
 
 	return m

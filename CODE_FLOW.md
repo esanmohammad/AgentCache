@@ -65,15 +65,30 @@ The returned `http.HandlerFunc` runs this sequence:
   → `PathTool`, else `PathSemantic`. `dec.Mode` is resolved live from
   `modesReg.Mode(path, provider, tenant)`. `p := h.paths[dec.Path]`.
   - Note: the `paths` map holds only `PathTool` and `PathSemantic` — those are the
-    two classify-and-serve lanes. The prefix lane is detection-only and **not wired
-    into the request path** today (its `InjectPrefixCache` adapters are no-ops);
-    native-cache injection is roadmap (PLAN_V2 M16).
+    two classify-and-serve lanes. `PathPrefix` is an **assist** lane (M16): it never
+    serves from cache, so `Classify` never returns it; its mode is read separately
+    via `h.cls.PathMode(PathPrefix, req)` (§1d′).
 
 ### 1d. Streaming branch
 - `isStream, isSSE := ad.(provider.StreamPath).StreamKind(path, rawQuery)` (Gemini
   only; others rely on `req.Params.Stream`).
 - `req.Params.Stream || isSSE` → `h.handleStream(...)` (§2) and return.
 - `isStream && !isSSE` (Gemini JSON-array stream) → `forwardAndCopy` passthrough.
+
+### 1d′. Prefix assist (M16, non-stream only)
+- Runs only when `h.prefix != nil` and `h.cls.PathMode(PathPrefix, req) != off`.
+- `boundary, stable := h.prefix.Observe(tenant, prefixAPIKey(clientCred), req.Raw)`
+  meters a stable common byte-prefix per (tenant, caller). `prefixAPIKey` is a
+  `sha256(cred)[:16]` fingerprint — the raw credential is never stored.
+- On `stable && boundary > 0`: increment `PrefixConfirmed{provider}`. If the route
+  is **live**, `injected := ad.InjectPrefixCache(req, boundary)`; if it changed the
+  bytes, set `ur.body = injected` and increment `PrefixInjected{provider}`.
+- **Invariants:** injection rewrites only `ur.body` (the upstream payload); the cache
+  key (`RawHash`/`ExactKey`, §1f) is derived from `req`, so two requests differing
+  only by an injected breakpoint still share a key and coalesce. A live **hit** (§1e)
+  short-circuits before any upstream call, so injection only ever reduces cost on a
+  miss — never changes which response is served. Real for Anthropic (`cache_control`);
+  OpenAI/Gemini adapters return `req.Raw` unchanged (their prefix caching is automatic).
 
 ### 1e. Live hit
 - `if p != nil && dec.Mode == cache.ModeLive`:

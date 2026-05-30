@@ -157,7 +157,7 @@ and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
 from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
 `bench/LIVE_REPORT.md`.
 
-**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far (Phase 0 + 1):**
+**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far (Phase 0 + 1 + M16):**
 M11 (graceful shutdown, server timeouts, `/readyz`, body cap, in-flight + upstream
 limits — all default-off), M12 (adaptive TTL wired into the tool & semantic store
 path, `learning.adaptive_ttl`, default off), M13 (cost-price refresh ticker,
@@ -166,7 +166,11 @@ config validation, boot self-check + a docs honesty pass), M14 (embedder factory
 + ONNX MiniLM backend behind `//go:build onnx` + bag-live refusal guard + optional
 negation/antonym serve veto — default build stays pure-Go), M15 (cacheability gate:
 forward-but-don't-cache truncated/refused/empty/soft-error-200 responses, default
-on; opt-in distributed same-key overwrite invalidation).
+on; opt-in distributed same-key overwrite invalidation), M16 (prefix assist lane
+wired into the non-stream path: real Anthropic `cache_control` injection on the
+outbound body only — key/isolation unchanged; OpenAI/Gemini honest no-ops;
+`prefix_confirmed`/`prefix_injected` metrics; explicit Gemini `cachedContent`
+deferred).
 
 **Known roadmap gaps (what the docs must NOT overstate):**
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
@@ -175,13 +179,19 @@ on; opt-in distributed same-key overwrite invalidation).
   onnx` but requires `go build -tags onnx` (cgo + onnxruntime + a model); that
   tagged backend (`internal/embed/onnx*.go`) is **not compiled in CI/dev here** —
   validate the `onnxruntime_go` API on first tagged build.
-- The **prefix lane is detection-only**: all `InjectPrefixCache` are no-ops and the
-  detector is unwired; native-cache injection is M16. (`routes.prefix.mode=live`
-  triggers a boot self-check warning today.)
+- The **prefix lane is an assist lane, wired (M16)**: the detector is wired into the
+  non-stream path (`handler.SetPrefixDetector`), and on a confirmed prefix the
+  Anthropic adapter splices a real `cache_control` breakpoint into the **outbound
+  body only** (never the keying `req`). OpenAI/Gemini `InjectPrefixCache` are
+  deliberate no-ops (their prefix caching is automatic) — a `prefix_confirmed ≫
+  prefix_injected` metric gap is expected, not a bug. The prefix lane never serves
+  from cache. **Explicit Gemini `cachedContent` is NOT built** (synchronous remote
+  resource lifecycle on the hot path is unsafe; deferred — still roadmap).
 - Not yet built: durable/cluster control plane (M17), encryption-at-rest / PII
   redaction / purge API / in-binary TLS (M18), tracing/audit (M19),
-  quota+sampling-budget hardening (M20), benchmark credibility (M21). See PLAN_V2
-  §6 for cross-cutting backstops (CI deps-purity, cache-format versioning, etc.).
+  quota+sampling-budget hardening (M20), benchmark credibility (M21), explicit
+  Gemini `cachedContent` (M16 follow-on). See PLAN_V2 §6 for cross-cutting backstops
+  (CI deps-purity, cache-format versioning, etc.).
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a

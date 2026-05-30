@@ -322,3 +322,37 @@ func TestDefensiveCopyDistinctBacking(t *testing.T) {
 		t.Fatalf("stored body = %q, want %q", stored, src)
 	}
 }
+
+// TestStatesMapIsBounded: the Detector must refuse to track NEW callers past
+// maxStates so the per-(tenant,apiKey) map cannot grow without bound under
+// credential churn or many tenants (a memory-exhaustion DoS). Already-tracked
+// callers keep working after the cap is reached. Regression for the M16 review.
+func TestStatesMapIsBounded(t *testing.T) {
+	d := New(4, 1, 8)
+
+	// A known caller seen BEFORE the cap keeps a live window.
+	d.Observe("t", "known", []byte("abcdefghij"))
+
+	// Flood with distinct keys well past the cap.
+	for i := 0; i < maxStates+50; i++ {
+		d.Observe("t", fmt.Sprintf("caller-%d", i), []byte("abcdefghij"))
+	}
+
+	d.mu.Lock()
+	n := len(d.states)
+	d.mu.Unlock()
+	if n > maxStates {
+		t.Fatalf("states map grew past the cap: len=%d, max=%d", n, maxStates)
+	}
+
+	// The pre-cap caller is still tracked and still detects (confirmations=1, so a
+	// qualifying LCP stabilizes immediately).
+	if b, stable := d.Observe("t", "known", []byte("abcdefghij")); !stable || b < 4 {
+		t.Fatalf("pre-cap caller lost its window after the flood: boundary=%d stable=%v", b, stable)
+	}
+
+	// A brand-new caller past the cap is refused (no detection), but never panics.
+	if b, stable := d.Observe("t", "post-cap-new", []byte("abcdefghij")); stable || b != 0 {
+		t.Fatalf("new caller past cap should be refused: boundary=%d stable=%v", b, stable)
+	}
+}

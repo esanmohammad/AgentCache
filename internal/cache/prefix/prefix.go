@@ -1,12 +1,14 @@
-// Package prefix implements Pattern 1 (prefix-cache) DETECTION for this
-// milestone. It watches a rolling window of recent request bodies per
-// (tenant, apiKey) tuple and reports when those bodies share a stable common
-// byte prefix that is long enough to be worth caching natively upstream.
+// Package prefix implements Pattern 1 (prefix-cache) detection. It watches a
+// rolling window of recent request bodies per (tenant, apiKey) tuple and reports
+// when those bodies share a stable common byte prefix long enough to be worth
+// caching natively upstream.
 //
-// This package does NOT inject native-cache markers into requests; it only
-// detects the boundary. A later milestone consumes the boundary returned here
-// (via Adapter.InjectPrefixCache) to splice provider-native prefix caching into
-// outbound requests. See PLAN.md §7 (Pattern 1).
+// This package only DETECTS the boundary (a byte offset); it injects nothing.
+// The proxy handler consumes the boundary returned here and, on a confirmed
+// prefix in live mode, calls Adapter.InjectPrefixCache to splice the provider's
+// native prefix-cache marker into the OUTBOUND request — real for Anthropic
+// (cache_control), a no-op for OpenAI/Gemini whose prefix caching is automatic
+// (M16). See PLAN.md §7 (Pattern 1) and CODE_FLOW.md §1d′.
 //
 // # Detection model
 //
@@ -43,6 +45,16 @@ type state struct {
 	// stableSet reports whether stableBoundary holds a confirmed boundary.
 	stableSet bool
 }
+
+// maxStates bounds the number of distinct (tenant, apiKey) windows the Detector
+// retains, mirroring cache.Modes' maxOverrides. The handler feeds Observe a
+// request-controlled key (a per-credential fingerprint) on every request, so
+// without a cap the states map would grow without limit under credential churn
+// or many tenants — a memory-exhaustion DoS. Refusing to track a NEW caller past
+// the cap is fail-safe: the prefix lane is a hint-only optimization that never
+// serves, so declining an overflow caller forgoes a cost saving, never
+// correctness.
+const maxStates = 8192
 
 // Detector detects a stable common byte prefix across a rolling window of
 // recent request bodies, partitioned by (tenant, apiKey). The zero value is not
@@ -106,20 +118,26 @@ func key(tenant, apiKey string) string {
 // A defensive copy of body is retained, so callers may reuse or mutate the
 // passed slice after the call returns.
 func (d *Detector) Observe(tenant, apiKey string, body []byte) (boundary int, stable bool) {
+	// Copy the caller's bytes OUTSIDE the lock: the copy touches only request-
+	// private memory and needs no synchronization, so it must not sit in the
+	// global critical section that every tenant/caller contends on.
+	cp := make([]byte, len(body))
+	copy(cp, body)
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	k := key(tenant, apiKey)
 	s := d.states[k]
 	if s == nil {
+		if len(d.states) >= maxStates {
+			// At the cap: refuse a new caller rather than grow without bound. The
+			// prefix lane never serves, so this only forgoes an optimization.
+			return 0, false
+		}
 		s = &state{}
 		d.states[k] = s
 	}
-
-	// Retain a defensive copy so external mutation of body cannot corrupt the
-	// window after we return.
-	cp := make([]byte, len(body))
-	copy(cp, body)
 
 	s.bodies = append(s.bodies, cp)
 	if len(s.bodies) > d.window {

@@ -3,7 +3,10 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +23,7 @@ import (
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
 	"agentcache/internal/cache/keying"
+	"agentcache/internal/cache/prefix"
 	"agentcache/internal/cache/validity"
 	"agentcache/internal/classifier"
 	"agentcache/internal/cost"
@@ -60,6 +64,12 @@ type Handler struct {
 	// gate, when set, rejects unsafe-to-cache responses before Store (M15). nil =
 	// no gating (everything parseable is cached, the pre-M15 behavior).
 	gate *validity.Gate
+	// prefix, when set, meters a stable per-(tenant, caller) request prefix and,
+	// when the prefix route is live, lets the adapter splice the provider's native
+	// prefix-cache marker into the OUTBOUND body (M16). nil = off (the default;
+	// detection-only/no injection). It never serves from cache and never affects
+	// the cache key.
+	prefix *prefix.Detector
 }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
@@ -172,6 +182,27 @@ func (r *releaseOnClose) Close() error {
 // to the client but NOT stored — so a bad answer can't poison the cache. nil (the
 // default) caches every parseable 2xx, preserving pre-M15 behavior. Wiring-time.
 func (h *Handler) SetCacheGate(g *validity.Gate) { h.gate = g }
+
+// SetPrefixDetector installs the Pattern 1 prefix-cache detector (M16). With it
+// set, the non-stream parseable path meters a stable common request prefix per
+// (tenant, caller); when the prefix route is live the matching adapter splices a
+// native-cache marker into the OUTBOUND body only. nil (the default) disables
+// prefix detection entirely (detection-only / no injection).
+//
+// CONTRACT: wiring-time only — call once before serving (h.prefix is then read
+// lock-free per request, like the other Set* setters).
+func (h *Handler) SetPrefixDetector(d *prefix.Detector) { h.prefix = d }
+
+// prefixAPIKey returns a non-reversible 16-hex-char fingerprint of a client
+// credential, used to sub-partition the prefix detector per caller WITHOUT ever
+// storing the raw key. Distinct callers under one tenant get distinct windows so
+// one caller's prompt prefix never influences another's confirmed boundary; the
+// tenant is always the outer partition, preserving isolation. An empty credential
+// yields a stable fingerprint (all keyless callers of a tenant share one window).
+func prefixAPIKey(cred string) string {
+	sum := sha256.Sum256([]byte(cred))
+	return hex.EncodeToString(sum[:])[:16]
+}
 
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
 func New(reg *provider.Registry, cls *classifier.Classifier,
@@ -292,6 +323,10 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			return
 		}
 		tenant := id.Tenant
+		// The client credential is read once: it gates the credential rewrite below
+		// and (fingerprinted) sub-partitions the prefix detector per caller. The raw
+		// value is never stored or logged.
+		clientCred := auth.CredentialFromRequest(r)
 		// Per-tenant quota (proxy-keys mode may set a budget; passthrough leaves it
 		// 0 = unlimited). Enforced before any upstream work so a throttled tenant
 		// costs nothing.
@@ -303,7 +338,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		}
 		// Rewrite the forwarded credential only when it differs from what the client
 		// sent (proxy-keys mode); passthrough forwards the client's own key verbatim.
-		if id.UpstreamKey != "" && id.UpstreamKey != auth.CredentialFromRequest(r) {
+		if id.UpstreamKey != "" && id.UpstreamKey != clientCred {
 			ur.upstreamKey = id.UpstreamKey
 		}
 
@@ -355,6 +390,31 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 			h.observe(start, string(dec.Path), provLabel, "passthrough")
 			h.account(tenant, string(dec.Path), provLabel, "passthrough", nil)
 			return
+		}
+
+		// Pattern 1 prefix-cache assist (M16), non-stream path only. Feed the
+		// per-(tenant, caller) window so a stable shared prefix can be confirmed,
+		// and — when the prefix route is live — let the adapter splice a native
+		// prefix-cache marker into the UPSTREAM body. Two invariants hold this safe:
+		//   * Keying is untouched. The cache key (RawHash/ExactKey, the coalKey
+		//     below) is derived from req, never from ur.body, so two requests that
+		//     differ only by an injected breakpoint still share a key and coalesce.
+		//   * Serving is untouched. Injection only changes what we send upstream on a
+		//     miss; it never changes which response we serve, so it is safe even on a
+		//     live hit (which short-circuits before any upstream call). Off/shadow
+		//     modes meter confirmations without rewriting the body.
+		if h.prefix != nil {
+			if pmode := h.cls.PathMode(cache.PathPrefix, req); pmode != cache.ModeOff {
+				if boundary, stable := h.prefix.Observe(tenant, prefixAPIKey(clientCred), req.Raw); stable && boundary > 0 {
+					h.metrics.PrefixConfirmed.WithLabelValues(provLabel).Inc()
+					if pmode == cache.ModeLive {
+						if injected := ad.InjectPrefixCache(req, boundary); len(injected) > 0 && !bytes.Equal(injected, req.Raw) {
+							ur.body = injected
+							h.metrics.PrefixInjected.WithLabelValues(provLabel).Inc()
+						}
+					}
+				}
+			}
 		}
 
 		// Live hit?

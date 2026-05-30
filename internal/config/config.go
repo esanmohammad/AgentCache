@@ -123,15 +123,19 @@ type Routes struct {
 // RouteCfg is the union of per-path tunables; only the fields relevant to a
 // given path are read.
 type RouteCfg struct {
-	Mode              Mode     `yaml:"mode"`
-	TTL               Duration `yaml:"ttl,omitempty"`
-	Strict            bool     `yaml:"strict,omitempty"`
-	MinPrefixBytes    int      `yaml:"min_prefix_bytes,omitempty"`
-	Confirmations     int      `yaml:"confirmations,omitempty"`
-	AnthropicTTL      string   `yaml:"anthropic_ttl,omitempty"`
-	GeminiMinExplicit int      `yaml:"gemini_min_explicit_tokens,omitempty"`
-	Threshold         float64  `yaml:"threshold,omitempty"`
-	Hybrid            Hybrid   `yaml:"hybrid,omitempty"`
+	Mode           Mode     `yaml:"mode"`
+	TTL            Duration `yaml:"ttl,omitempty"`
+	Strict         bool     `yaml:"strict,omitempty"`
+	MinPrefixBytes int      `yaml:"min_prefix_bytes,omitempty"`
+	Confirmations  int      `yaml:"confirmations,omitempty"`
+	// Window is the prefix detector's rolling per-(tenant,caller) body window
+	// (M16); a stable common prefix must persist across Confirmations of these.
+	// Read by routes.prefix only (default 8).
+	Window            int     `yaml:"window,omitempty"`
+	AnthropicTTL      string  `yaml:"anthropic_ttl,omitempty"`
+	GeminiMinExplicit int     `yaml:"gemini_min_explicit_tokens,omitempty"`
+	Threshold         float64 `yaml:"threshold,omitempty"`
+	Hybrid            Hybrid  `yaml:"hybrid,omitempty"`
 	// NegationGuard enables the default-off antonym/negation serve veto on the
 	// semantic lane (turns a hit into a miss when query and candidate differ in a
 	// negation/antonym token). Read by routes.semantic only.
@@ -291,7 +295,7 @@ func Default() Config {
 		Routes: Routes{
 			Coalesce: RouteCfg{Mode: ModeLive},
 			Tool:     RouteCfg{Mode: ModeLive, TTL: Duration(5 * time.Minute), Strict: true},
-			Prefix: RouteCfg{Mode: ModeLive, MinPrefixBytes: 1024, Confirmations: 3,
+			Prefix: RouteCfg{Mode: ModeLive, MinPrefixBytes: 1024, Confirmations: 3, Window: 8,
 				AnthropicTTL: "1h", GeminiMinExplicit: 2048},
 			Semantic: RouteCfg{Mode: ModeShadow, Threshold: 0.95, TTL: Duration(30 * time.Minute),
 				Hybrid: Hybrid{BM25: true, RRF: true, Reranker: "feature"}},

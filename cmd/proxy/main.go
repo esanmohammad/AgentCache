@@ -19,6 +19,7 @@ import (
 	"agentcache/internal/auth"
 	"agentcache/internal/cache"
 	"agentcache/internal/cache/coalesce"
+	"agentcache/internal/cache/prefix"
 	"agentcache/internal/cache/semantic"
 	"agentcache/internal/cache/tool"
 	"agentcache/internal/cache/validity"
@@ -193,7 +194,11 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// Runtime-mutable mode registry: the classifier reads it per request and the
 	// shadow drift detector can demote a live route to shadow through it.
 	modesReg := cache.NewModes(map[cache.Name]cache.Mode{
-		cache.PathTool:     cache.Mode(string(cfg.Routes.Tool.Mode)),
+		cache.PathTool: cache.Mode(string(cfg.Routes.Tool.Mode)),
+		// PathPrefix is an assist lane (Pattern 1), not a serve-from-cache lane: the
+		// classifier never selects it, but registering it here lets the dashboard
+		// flip its mode and gates native-cache injection (off|shadow|live).
+		cache.PathPrefix:   cache.Mode(string(cfg.Routes.Prefix.Mode)),
 		cache.PathSemantic: cache.Mode(string(cfg.Routes.Semantic.Mode)),
 	})
 	// Refuse to serve the semantic lane LIVE on the lexical bag baseline unless
@@ -215,7 +220,12 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	reg := provider.NewRegistry()
 	reg.Register(provider.NewOpenAIChat(cfg.Providers["openai-chat"].Upstream))
 	reg.Register(provider.NewOpenAIResponses(cfg.Providers["openai-responses"].Upstream))
-	reg.Register(provider.NewAnthropic(cfg.Providers["anthropic"].Upstream))
+	anthropicAd := provider.NewAnthropic(cfg.Providers["anthropic"].Upstream)
+	// Native prefix-cache ttl for the Anthropic cache_control marker spliced on a
+	// confirmed prefix (M16). Set once here, before serving, so InjectPrefixCache
+	// reads it lock-free.
+	anthropicAd.SetCacheControlTTL(cfg.Routes.Prefix.AnthropicTTL)
+	reg.Register(anthropicAd)
 	reg.Register(provider.NewGemini(cfg.Providers["gemini"].Upstream))
 
 	// Shadow/learning & safety layer (PLAN.md §10): divergence logging, threshold
@@ -268,6 +278,14 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	}
 
 	h := proxy.New(reg, cls, paths, group, metrics, log, eng)
+
+	// Pattern 1 prefix-cache assist (M16): meter a stable per-(tenant, caller)
+	// request prefix and, when routes.prefix is live, let the adapter splice the
+	// provider's native-cache marker into the outbound body (real for Anthropic;
+	// OpenAI/Gemini cache prefixes automatically, so their adapters inject nothing).
+	// Never serves from cache and never affects the cache key.
+	h.SetPrefixDetector(prefix.New(
+		cfg.Routes.Prefix.MinPrefixBytes, cfg.Routes.Prefix.Confirmations, cfg.Routes.Prefix.Window))
 
 	// Auth & tenancy (PLAN.md §12). Passthrough is the single-tenant default
 	// (tenant derived from the client's own provider key, forwarded verbatim). In

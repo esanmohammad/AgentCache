@@ -52,7 +52,7 @@ flowchart TB
     direction LR
     L1["coalesce<br/>singleflight"]
     L2["tool<br/>exact · JCS · RawHash"]
-    L3["prefix<br/>detection-only today · injection: roadmap (PLAN_V2 M16)"]
+    L3["prefix<br/>assist lane · injects Anthropic cache_control on a confirmed prefix (M16); OpenAI/Gemini auto"]
     L4["semantic<br/>Tier 3: cosine + BM25 + RRF + reranker<br/>lexical bag embedder today · real model: roadmap (M14)"]
   end
 

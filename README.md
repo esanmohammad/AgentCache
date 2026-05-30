@@ -65,7 +65,7 @@ and tenant.
 |---|---|---|---|
 | **Coalesce** | in-flight dedup | zero | N identical concurrent requests collapse to **one** upstream call. |
 | **Tool** | exact | zero | Identical tool call + unchanged schema → byte-exact replay (JCS-canonicalized, RFC 8785). |
-| **Prefix** | native-cache assist | zero | **Detects** stable prompt prefixes today. Actively driving the provider's *own* prompt cache (Anthropic `cache_control`, Gemini `cachedContent`) is **roadmap** ([PLAN_V2 M16](./PLAN_V2.md)); OpenAI prefix caching is automatic upstream regardless. |
+| **Prefix** | native-cache assist | zero | Detects a stable prompt prefix per (tenant, caller); on confirmation it splices the provider's *own* prompt-cache marker into the outbound request — **real for Anthropic** (`cache_control`). OpenAI & Gemini prefix-cache automatically upstream, so nothing is injected there (a `prefix_confirmed ≫ prefix_injected` gap is expected). Explicit Gemini `cachedContent` is still roadmap. Never serves from cache; never affects the cache key ([M16](./PLAN_V2.md)). |
 | **Semantic** | Tier 3 | gated | Embedding + BM25 retrieval, RRF fusion, a feature reranker, and a **confidence gate** — serves a near-duplicate only above a calibrated similarity threshold.¹ |
 
 > ¹ The shipped embedder is a dependency-free **lexical baseline** (feature
@@ -75,7 +75,8 @@ and tenant.
 > same interface — that's [PLAN_V2 M14](./PLAN_V2.md), the work that makes
 > "semantic" mean meaning. Of the four rows, **Tool** and **Semantic** are the
 > two that classify-and-serve; **Coalesce** is an in-flight wrapper and **Prefix**
-> is detection-only today.
+> is an assist lane (it injects a native-cache hint upstream but never serves a
+> cached response itself).
 
 ---
 

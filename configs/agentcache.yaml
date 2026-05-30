@@ -63,11 +63,19 @@ routes:
     ttl: 5m
     strict: true
   prefix:
+    # Pattern 1 ASSIST lane (M16): never serves from cache. On a confirmed stable
+    # prefix it lets the adapter splice the provider's NATIVE prefix-cache marker
+    # into the outbound request. mode gates injection: off = detect nothing,
+    # shadow = meter confirmations only, live = inject. Real for Anthropic
+    # (cache_control); OpenAI & Gemini cache prefixes automatically, so their
+    # adapters inject nothing (the prefix_confirmed >> prefix_injected metric gap
+    # is expected). Explicit Gemini cachedContent is a roadmap item (not built).
     mode: live
-    min_prefix_bytes: 1024
-    confirmations: 3
-    anthropic_ttl: 1h
-    gemini_min_explicit_tokens: 2048
+    min_prefix_bytes: 1024 # min stable common-prefix length (bytes) worth caching
+    confirmations: 3 # consecutive observations a prefix must persist before it injects
+    window: 8 # rolling per-(tenant,caller) body window the common prefix is measured over
+    anthropic_ttl: 1h # ttl in the injected cache_control marker ("5m"|"1h"; ""=default 5m)
+    gemini_min_explicit_tokens: 2048 # advisory; explicit cachedContent is not built
   semantic:
     mode: shadow # promote to live once thresholds are learned
     threshold: 0.95

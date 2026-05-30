@@ -1,7 +1,14 @@
 // Package classifier performs ordered, first-match cache-path selection for an
-// inbound canonical request. For this milestone it chooses between exactly two
+// inbound canonical request. Classify chooses between exactly two serve-from-cache
 // lanes: the tool path (cache.PathTool) and the semantic path
 // (cache.PathSemantic). See PLAN.md §6–§7.
+//
+// cache.PathPrefix is deliberately NOT a Classify outcome: the prefix lane is an
+// ASSIST lane (Pattern 1), not a serve-from-cache lane. It never returns a cached
+// response; it only meters a stable prefix and lets the proxy splice the
+// provider's own native-cache marker into the outbound request. Its mode is read
+// directly via PathMode rather than through Classify. cache.PathCoalesce is
+// likewise not a Classify outcome (singleflight wraps the whole handler).
 //
 // The selection is deliberately cheap and side-effect free: it inspects only
 // the shape of the request (declared tools and the trailing message) and never
@@ -48,6 +55,15 @@ func (c *Classifier) Classify(req *provider.CanonicalRequest) cache.Decision {
 		path = cache.PathTool
 	}
 	return cache.Decision{Path: path, Mode: c.mode(path, req)}
+}
+
+// PathMode resolves the configured mode for an ARBITRARY path on req's route,
+// independent of which path Classify selects. The prefix assist lane uses it to
+// gate native-cache injection: prefix is never a Classify outcome, so the handler
+// reads its (off|shadow|live) mode here. It reads the same runtime registry the
+// classifier consults, so dashboard/drift changes take effect immediately.
+func (c *Classifier) PathMode(name cache.Name, req *provider.CanonicalRequest) cache.Mode {
+	return c.mode(name, req)
 }
 
 // mode returns the effective mode for the chosen path on req's route, or

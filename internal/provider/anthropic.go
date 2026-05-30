@@ -19,6 +19,12 @@ const defaultAnthropicUpstream = "https://api.anthropic.com"
 // canonical model. See PLAN.md §5.
 type AnthropicAdapter struct {
 	upstream string
+	// cacheControlTTL is the ttl emitted in injected cache_control markers:
+	// "" (the provider's default 5-minute ephemeral cache, emitted as a bare
+	// {"type":"ephemeral"}), "5m", or "1h". Set once at the composition root via
+	// SetCacheControlTTL before serving, so InjectPrefixCache reads it without a
+	// lock.
+	cacheControlTTL string
 }
 
 // NewAnthropic returns an Anthropic adapter targeting upstream. An empty
@@ -29,6 +35,17 @@ func NewAnthropic(upstream string) *AnthropicAdapter {
 	}
 	return &AnthropicAdapter{upstream: upstream}
 }
+
+// SetCacheControlTTL sets the ttl injected with the Anthropic cache_control
+// marker. Valid values are "" (default 5-minute ephemeral, a bare
+// {"type":"ephemeral"}), "5m", or "1h". This is a wiring-time setter (not a
+// NewAnthropic parameter, per the no-constructor-widening convention).
+//
+// CONTRACT: call this exactly once at the composition root BEFORE the server
+// starts serving. The field is then read lock-free by InjectPrefixCache on every
+// request goroutine; a runtime caller would introduce a data race. Do not add a
+// dashboard/API path that mutates it without first converting it to an atomic.
+func (a *AnthropicAdapter) SetCacheControlTTL(ttl string) { a.cacheControlTTL = ttl }
 
 var _ Adapter = (*AnthropicAdapter)(nil)
 
@@ -756,21 +773,236 @@ func (a *AnthropicAdapter) EncodeStream(resp *CanonicalResponse, w io.Writer, pa
 	return nil
 }
 
-// InjectPrefixCache returns the canonicalized request body. For boundary <= 0 it
-// is an explicit no-op. For a positive boundary this is where an Anthropic
-// cache_control marker ({"type":"ephemeral","ttl":"1h"}) would be spliced onto
-// the prefix block; the current minimal implementation returns req.Raw
-// unchanged. See notes — native cache_control injection is a later milestone.
+// InjectPrefixCache splices an Anthropic cache_control breakpoint into the
+// OUTBOUND request body so the provider caches the stable prefix natively
+// (Pattern 1). boundary is the prefix.Detector's confirmed common-prefix length
+// in bytes; a non-positive boundary is an explicit no-op (no stable prefix yet).
+//
+// The marker is placed at a structurally valid prefix tail — the last block of
+// the system field if present, else the last content block of the first
+// message — which conservatively caches everything up to and including that
+// block (system, or system+first turn). The byte boundary is used only as a
+// gate (there IS a long stable shared prefix worth caching); the splice point is
+// chosen structurally because a byte offset can land mid-token/mid-JSON, which
+// would be invalid.
+//
+// Injection operates on the RAW JSON (not the lossy anRequest struct, which has
+// no cache_control field and would silently drop it plus any other unmodeled
+// fields). It is fail-safe: on any decode/encode problem it returns req.Raw
+// unchanged, never a corrupted body. The result is used only upstream; the cache
+// key is derived from req (pre-injection), so injection never changes keying.
 func (a *AnthropicAdapter) InjectPrefixCache(req *CanonicalRequest, boundary int) []byte {
 	if req == nil {
 		return nil
 	}
-	if boundary <= 0 {
+	if boundary <= 0 || len(req.Raw) == 0 {
 		return req.Raw
 	}
-	// TODO(milestone: native-cache): splice cache_control onto the prefix block
-	// at `boundary`. Returning req.Raw is a correct, conservative placeholder.
-	return req.Raw
+	out, err := injectAnthropicCacheControl(req.Raw, a.cacheControlTTL)
+	if err != nil {
+		return req.Raw // fail toward the unmodified body — never corrupt the request
+	}
+	return out
+}
+
+// anCacheControlMarker is the cache_control value spliced onto the prefix block.
+// ttl is omitted for the provider's default 5-minute ephemeral cache and emitted
+// only when explicitly "5m"/"1h".
+type anCacheControlMarker struct {
+	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
+}
+
+// anTextBlockCC is a freshly-minted text block carrying a cache_control marker,
+// used when converting a string system/content field into a one-element block
+// array (a plain string has nowhere to hang the per-block cache_control).
+type anTextBlockCC struct {
+	Type         string          `json:"type"`
+	Text         string          `json:"text"`
+	CacheControl json.RawMessage `json:"cache_control"`
+}
+
+// maxAnthropicBreakpoints is the Anthropic Messages API limit on explicit
+// cache_control breakpoints per request; a 5th is a 400. If the client already
+// declared this many, injection no-ops rather than push the request over.
+const maxAnthropicBreakpoints = 4
+
+// cacheableAnthropicBlockTypes are the content-block types that may carry a
+// cache_control marker. thinking / redacted_thinking (and any unknown future
+// type) may NOT — the API rejects a marker on them — so injection skips them.
+var cacheableAnthropicBlockTypes = map[string]bool{
+	"text": true, "image": true, "document": true, "tool_use": true, "tool_result": true,
+}
+
+// injectAnthropicCacheControl decodes raw into a generic map (preserving every
+// unmodeled field byte-for-byte as json.RawMessage), attaches a cache_control
+// marker to the last block of the system field — or, failing that, the last
+// content block of the first message — and re-marshals. It returns (raw, nil)
+// when there is no suitable place to mark (so the caller forwards the original
+// unchanged), and a non-nil error only on a genuine decode/encode failure.
+//
+// It never pushes the request past the provider's breakpoint limit, never
+// overwrites a client's existing cache_control, and never marks a block type the
+// API forbids — each of those cases falls through to the next candidate or to an
+// unchanged body.
+func injectAnthropicCacheControl(raw []byte, ttl string) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, err
+	}
+	// The client may already be at the breakpoint cap; adding one more would 400.
+	if countAnthropicBreakpoints(root) >= maxAnthropicBreakpoints {
+		return raw, nil
+	}
+	markerBytes, err := json.Marshal(anCacheControlMarker{Type: "ephemeral", TTL: ttl})
+	if err != nil {
+		return nil, err
+	}
+	marker := json.RawMessage(markerBytes)
+
+	// Prefer the system field: the most common stable prefix across callers.
+	if sys, ok := root["system"]; ok {
+		if newSys, serr := attachAnthropicCacheControl(sys, marker); serr == nil && newSys != nil {
+			root["system"] = newSys
+			return json.Marshal(root)
+		}
+		// Unmarkable system (already-marked tail, forbidden type, null, …) falls
+		// through to the first message below.
+	}
+
+	// Fall back to the first message's content.
+	if msgsRaw, ok := root["messages"]; ok {
+		var msgs []json.RawMessage
+		if json.Unmarshal(msgsRaw, &msgs) == nil && len(msgs) > 0 {
+			var m0 map[string]json.RawMessage
+			if json.Unmarshal(msgs[0], &m0) == nil {
+				if content, ok := m0["content"]; ok {
+					if newContent, cerr := attachAnthropicCacheControl(content, marker); cerr == nil && newContent != nil {
+						m0["content"] = newContent
+						if nm, merr := json.Marshal(m0); merr == nil {
+							msgs[0] = nm
+							if nmsgs, msgErr := json.Marshal(msgs); msgErr == nil {
+								root["messages"] = nmsgs
+								return json.Marshal(root)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Nothing suitable to mark; forward the body unchanged.
+	return raw, nil
+}
+
+// countAnthropicBreakpoints counts the cache_control markers the client already
+// placed across the cache-eligible locations: system blocks, tool definitions,
+// and every message's content blocks. Used to avoid creating a 5th breakpoint.
+func countAnthropicBreakpoints(root map[string]json.RawMessage) int {
+	n := countCacheControlInBlocks(root["system"]) + countCacheControlInBlocks(root["tools"])
+	if msgsRaw, ok := root["messages"]; ok {
+		var msgs []json.RawMessage
+		if json.Unmarshal(msgsRaw, &msgs) == nil {
+			for _, m := range msgs {
+				var mm map[string]json.RawMessage
+				if json.Unmarshal(m, &mm) == nil {
+					n += countCacheControlInBlocks(mm["content"])
+				}
+			}
+		}
+	}
+	return n
+}
+
+// countCacheControlInBlocks counts array elements that carry a non-null
+// cache_control key. A non-array (string / absent) field has none. A null array
+// element decodes to a nil map and is safely skipped.
+func countCacheControlInBlocks(field json.RawMessage) int {
+	s := strings.TrimSpace(string(field))
+	if s == "" || s[0] != '[' {
+		return 0
+	}
+	var arr []map[string]json.RawMessage
+	if json.Unmarshal(field, &arr) != nil {
+		return 0
+	}
+	n := 0
+	for _, b := range arr {
+		if cc, ok := b["cache_control"]; ok && strings.TrimSpace(string(cc)) != "null" {
+			n++
+		}
+	}
+	return n
+}
+
+// attachAnthropicCacheControl returns field with a cache_control marker attached
+// to its last block. field may be a JSON string (wrapped into a one-element text
+// block array) or a JSON array of block objects (marker added to the last
+// element). It returns (nil, nil) — so the caller can fall through to the next
+// candidate — for an empty/null field, a last element that is null or not an
+// object, a last block that ALREADY carries cache_control (never clobber a
+// client's breakpoint or its ttl), or a block whose type cannot be cached
+// (thinking/redacted_thinking/unknown). It returns (nil, err) only on malformed
+// JSON.
+func attachAnthropicCacheControl(field, marker json.RawMessage) (json.RawMessage, error) {
+	s := strings.TrimSpace(string(field))
+	if s == "" || s == "null" {
+		return nil, nil
+	}
+	switch s[0] {
+	case '"':
+		var str string
+		if err := json.Unmarshal(field, &str); err != nil {
+			return nil, err
+		}
+		if str == "" {
+			return nil, nil
+		}
+		// A bare string is implicitly a text block — always cacheable.
+		return json.Marshal([]anTextBlockCC{{Type: "text", Text: str, CacheControl: marker}})
+	case '[':
+		var arr []json.RawMessage
+		if err := json.Unmarshal(field, &arr); err != nil {
+			return nil, err
+		}
+		if len(arr) == 0 {
+			return nil, nil
+		}
+		var last map[string]json.RawMessage
+		if err := json.Unmarshal(arr[len(arr)-1], &last); err != nil {
+			return nil, err // last element is not an object; do not touch it
+		}
+		if last == nil {
+			return nil, nil // a JSON null element — unmarkable, fall through
+		}
+		if _, exists := last["cache_control"]; exists {
+			return nil, nil // client already declared a breakpoint here — never clobber it
+		}
+		if !anthropicBlockTypeCacheable(last["type"]) {
+			return nil, nil // thinking/redacted_thinking/unknown — cannot carry cache_control
+		}
+		last["cache_control"] = marker
+		nb, err := json.Marshal(last)
+		if err != nil {
+			return nil, err
+		}
+		arr[len(arr)-1] = nb
+		return json.Marshal(arr)
+	default:
+		return nil, nil // numeric/object shape we don't expect — leave untouched
+	}
+}
+
+// anthropicBlockTypeCacheable reports whether a content block's "type" value may
+// carry a cache_control marker. A missing or non-string type is treated as not
+// cacheable (conservative: never mark a block we can't classify).
+func anthropicBlockTypeCacheable(typeField json.RawMessage) bool {
+	var t string
+	if json.Unmarshal(typeField, &t) != nil {
+		return false
+	}
+	return cacheableAnthropicBlockTypes[t]
 }
 
 // Pricing reports per-1M-token costs. The cost engine is deferred, so this
