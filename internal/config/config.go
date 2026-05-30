@@ -35,13 +35,13 @@ type Config struct {
 
 // Obs configures observability (M19): request-id forwarding, OpenTelemetry
 // tracing (built only with -tags otel; the no-op default ignores it), and the
-// structured audit log. All default off/safe and add no dependency to the
-// default build except correlation (chi + slog, already linked).
+// structured audit log. Correlation + audit are ON by default (chi + slog, no
+// added dependency); tracing needs -tags otel + a configured endpoint.
 type Obs struct {
 	// ForwardRequestID copies the correlation id into an outbound
 	// X-AgentCache-Request-Id header on upstream requests. It carries neither the
-	// tenant nor any credential. Default off.
-	ForwardRequestID bool    `yaml:"forward_request_id,omitempty"`
+	// tenant nor any credential. Default ON.
+	ForwardRequestID bool    `yaml:"forward_request_id"`
 	Tracing          Tracing `yaml:"tracing,omitempty"`
 	Audit            Audit   `yaml:"audit,omitempty"`
 }
@@ -58,7 +58,7 @@ type Tracing struct {
 
 // Audit toggles the structured audit log (mode changes, key mint/revoke, auth
 // denials, purges). Records go to slog (and an optional sink wired in code).
-// Default off; a disabled audit log is a no-op, never a credential leak.
+// Default ON; it never carries a credential (auth denials log a key fingerprint).
 type Audit struct {
 	Enabled bool `yaml:"enabled"`
 }
@@ -107,7 +107,10 @@ type Admin struct {
 // ControlPlane configures the durable + cluster-global mode control plane (M17):
 // whether per-route mode overrides and per-path defaults survive restarts (and,
 // when storage.redis.distributed is also on, propagate across the cluster).
-// Default off — the registry is purely in-memory, byte-identical to pre-M17.
+// Default ON: drift demotions and dashboard kill-switches persist to L2 and
+// replay at boot. NOTE: with durable state, the persisted snapshot — not the
+// config file — is authoritative for modes; wipe acmode:state (fresh DB) to make
+// the config authoritative again. Set durable:false for a purely in-memory registry.
 type ControlPlane struct {
 	// Durable persists the mode registry (drift demotions, dashboard kill-switches)
 	// to the configured L2 and replays it at boot. With storage.redis.distributed
@@ -241,14 +244,14 @@ type RouteCfg struct {
 	GeminiMinExplicit int     `yaml:"gemini_min_explicit_tokens,omitempty"`
 	Threshold         float64 `yaml:"threshold,omitempty"`
 	Hybrid            Hybrid  `yaml:"hybrid,omitempty"`
-	// NegationGuard enables the default-off antonym/negation serve veto on the
-	// semantic lane (turns a hit into a miss when query and candidate differ in a
-	// negation/antonym token). Read by routes.semantic only.
-	NegationGuard bool `yaml:"negation_guard,omitempty"`
+	// NegationGuard enables the antonym/negation serve veto on the semantic lane
+	// (turns a hit into a miss when query and candidate differ in a negation/antonym
+	// token). Default ON (a safety veto). Read by routes.semantic only.
+	NegationGuard bool `yaml:"negation_guard"`
 	// MaxVectors caps the per-namespace brute vector index (M22.8); when a new
 	// entry would exceed it the least-recently-written vector is evicted, bounding
-	// memory/latency as a real embedder grows the corpus. 0 = unbounded (default).
-	// Read by routes.semantic only.
+	// memory/latency as a real embedder grows the corpus. Default 50000; 0 =
+	// unbounded. Read by routes.semantic only.
 	MaxVectors int `yaml:"max_vectors,omitempty"`
 }
 
@@ -311,8 +314,9 @@ type Learning struct {
 	TTLMax Duration `yaml:"ttl_max"`
 	// AdaptiveTTL, when true, sizes tool & semantic store TTLs from the live
 	// shadow match-rate (shrinking under fp_budget) instead of the static
-	// configured TTL. Default false. Only takes effect once a route reaches
-	// min_support shadow samples (until then the controller returns the base TTL).
+	// configured TTL. Default ON, and fail-safe: it returns the base TTL until a
+	// route reaches min_support shadow samples, so it never shortens a TTL without
+	// evidence.
 	AdaptiveTTL bool `yaml:"adaptive_ttl"`
 	// SampleRoutePerMin caps the permanent live shadow sampling rate per route
 	// (samples/min); SampleUSDPerMin caps the global estimated USD/min spent on the
@@ -428,6 +432,7 @@ func Default() Config {
 			Prefix: RouteCfg{Mode: ModeLive, MinPrefixBytes: 1024, Confirmations: 3, Window: 8,
 				AnthropicTTL: "1h", GeminiMinExplicit: 2048},
 			Semantic: RouteCfg{Mode: ModeShadow, Threshold: 0.95, TTL: Duration(30 * time.Minute),
+				NegationGuard: true, MaxVectors: 50000,
 				Hybrid: Hybrid{BM25: true, RRF: true, Reranker: "feature"}},
 		},
 		Patterns: Patterns{
@@ -444,6 +449,7 @@ func Default() Config {
 			Window:          500,
 			TTLMin:          Duration(time.Minute),
 			TTLMax:          Duration(time.Hour),
+			AdaptiveTTL:     true,
 		},
 		Auth:      Auth{Mode: "passthrough", Quota: Quota{Window: Duration(time.Minute), IdleTTL: Duration(10 * time.Minute)}},
 		Tenancy:   Tenancy{NamespaceCache: true},
@@ -452,8 +458,12 @@ func Default() Config {
 			Enabled: true, RejectEmptyContent: true, RejectTruncated: true,
 			RejectSafety: true, RejectSoftError: true,
 		},
-		ControlPlane: ControlPlane{Durable: false},
-		Obs:          Obs{Tracing: Tracing{ServiceName: "agentcache"}},
+		ControlPlane: ControlPlane{Durable: true},
+		Obs: Obs{
+			ForwardRequestID: true,
+			Tracing:          Tracing{ServiceName: "agentcache"},
+			Audit:            Audit{Enabled: true},
+		},
 	}
 }
 

@@ -53,8 +53,10 @@ storage:
 # concurrent CONFLICTING writes to one route from different nodes may briefly
 # diverge until the next write/restart; durable state is authoritative on restart.
 # Drift auto-demotes converge safely (all nodes demote to the same value).
+# Default ON: with durable state the persisted snapshot — not this file — is
+# authoritative for modes (point at a fresh DB to reset).
 control_plane:
-  durable: false
+  durable: true
 
 # Security & compliance (M18). All four features are DEFAULT OFF and preserve
 # tenant isolation + the single static binary. Isolation note: encryption seals
@@ -150,10 +152,10 @@ routes:
     mode: shadow # promote to live once thresholds are learned
     threshold: 0.95
     ttl: 30m
-    negation_guard: false # default-off serve veto: never serve a polarity-inverted
+    negation_guard: true # serve veto (default ON): never serve a polarity-inverted
     # candidate ("approve" vs "deny", "safe" vs "not safe"). Only turns a hit into a miss.
-    max_vectors: 0 # per-namespace vector cap (M22.8); >0 enables LRU eviction so a
-    # real embedder's corpus growth can't make the brute index a memory/latency DoS.
+    max_vectors: 50000 # per-namespace vector cap (M22.8) with LRU eviction so a real
+    # embedder's corpus growth can't make the brute index a memory/latency DoS. 0 = unbounded.
     hybrid:
       bm25: true
       rrf: true
@@ -190,8 +192,9 @@ learning:
   window: 500 # per-route rolling sample capacity
   ttl_min: 1m
   ttl_max: 1h
-  adaptive_ttl: false # size store TTLs from the live shadow match-rate under fp_budget;
-  # default off (static ttl). Only acts once a route reaches min_support samples.
+  adaptive_ttl: true # size store TTLs from the live shadow match-rate under fp_budget
+  # (default ON). Fail-safe: returns the static base TTL until a route reaches
+  # min_support samples, so it never shortens a TTL without evidence.
   # Live shadow sampling cost ceiling (M20). The permanent sample re-calls upstream
   # (billable); these cap how much that costs. 0 = unlimited (today's behavior).
   sample_route_per_min: 0 # max samples/min per route (soft per-route rate)
@@ -237,12 +240,13 @@ dashboard:
 # ignores the tracing block (no-op). The audit log is pure slog.
 obs:
   # Forward the correlation id to the upstream provider in an
-  # X-AgentCache-Request-Id header (never the tenant or any credential).
-  forward_request_id: false
+  # X-AgentCache-Request-Id header (never the tenant or any credential). Default ON.
+  forward_request_id: true
   tracing:
     enabled: false # effective ONLY in a binary built with `-tags otel`
     endpoint: "" # OTLP collector; empty => spans emit to the logger
     service_name: agentcache
     sample_ratio: 0 # (0,1) head sampling ratio; <=0 or >=1 => always sample when enabled
   audit:
-    enabled: false # structured audit log: mode changes, key mint/revoke, auth denials, purges
+    enabled: true # structured audit log (default ON): mode changes, key mint/revoke,
+    # auth denials (key fingerprint only — never the raw key), purges. Pure slog.
