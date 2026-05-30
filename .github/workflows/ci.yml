@@ -74,21 +74,30 @@ jobs:
         run: go test -tags otel -count=1 ./internal/obs/
 
   onnx-build:
-    name: tagged build — onnx (best-effort)
+    name: tagged build — onnx
     runs-on: ubuntu-latest
-    # The ONNX backend needs cgo + a libonnxruntime shared library + a model file,
-    # which are not provisioned here, so this job is informational rather than
-    # blocking. It still catches Go-level compile breakage in the tagged files.
-    continue-on-error: true
+    # The onnxruntime_go binding dlopen-loads libonnxruntime at RUNTIME (via
+    # ORT_DYLIB_PATH), so the tagged tree COMPILES with no native lib present — this
+    # job is therefore a blocking build+vet gate, not best-effort. The pure-Go core
+    # (WordPiece tokenizer + masked-mean-pool) is unit-tested here too. Only actual
+    # model INFERENCE needs the shared lib + a MiniLM model, so the bench MEASURED
+    # test (internal/bench TestRewordedMeasuredRecall) is intentionally NOT run here.
+    env:
+      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: vet -tags onnx (compile-check the tagged files)
+      - name: build -tags onnx
+        run: go build -tags onnx ./...
+      - name: vet -tags onnx
         run: go vet -tags onnx ./internal/embed/ ./internal/bench/
+      - name: test -tags onnx (tokenizer + pooling; no model needed)
+        run: go test -tags onnx -count=1 ./internal/embed/
 
-  # gemini_cachedcontent is a roadmap tag (M16 follow-on) with no compiled code
-  # yet; it is intentionally NOT built here. Add a matrix entry when that backend
-  # lands so its tagged build is gated from day one.
+  # gemini cachedContent is now built into the DEFAULT binary (M23) — it makes
+  # outbound cachedContents calls only when configured (prefix.gemini_min_explicit_tokens
+  # > 0) and is exercised by the default gate against an httptest fake upstream, so
+  # it needs no separate tagged build here.

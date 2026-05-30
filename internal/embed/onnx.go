@@ -128,16 +128,27 @@ func (e *ONNXEmbedder) Embed(text string) ([]float32, error) {
 	}
 	defer out.Destroy()
 
-	// last_hidden_state is [1, seq, hidden]; masked mean-pool over the seq axis.
-	hidden := e.dim
-	data := out.GetData()
-	if len(data) < int(seq)*hidden {
-		return nil, fmt.Errorf("embed(onnx): short output %d, want >= %d", len(data), int(seq)*hidden)
+	// last_hidden_state is [1, seq, hidden]; masked mean-pool over the seq axis,
+	// then L2-normalize. The pooling is factored into a pure helper so it (the
+	// deterministic core) is unit-tested without a live session — the model Run
+	// above is the only step that needs the native onnxruntime library.
+	return maskedMeanPool(out.GetData(), mask, int(seq), e.dim)
+}
+
+// maskedMeanPool averages the per-token hidden vectors in data (a [seq, hidden]
+// row-major matrix) over the positions whose attention mask is non-zero, then
+// L2-normalizes the mean so it satisfies the cosine==dot-product index
+// assumption. It returns an error if data is shorter than seq*hidden. This is the
+// deterministic, library-free core of Embed; keep it pure so onnx_unit_test.go
+// can exercise the pooling math under -tags onnx without provisioning a model.
+func maskedMeanPool(data []float32, mask []int64, seq, hidden int) ([]float32, error) {
+	if len(data) < seq*hidden {
+		return nil, fmt.Errorf("embed(onnx): short output %d, want >= %d", len(data), seq*hidden)
 	}
 	pooled := make([]float32, hidden)
 	var count float32
-	for t := 0; t < int(seq); t++ {
-		if mask[t] == 0 {
+	for t := 0; t < seq; t++ {
+		if t < len(mask) && mask[t] == 0 {
 			continue
 		}
 		count++
