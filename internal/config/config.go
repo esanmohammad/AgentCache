@@ -27,6 +27,19 @@ type Config struct {
 	Tenancy       Tenancy             `yaml:"tenancy"`
 	Dashboard     Dashboard           `yaml:"dashboard"`
 	Validity      Validity            `yaml:"validity"`
+	ControlPlane  ControlPlane        `yaml:"control_plane"`
+}
+
+// ControlPlane configures the durable + cluster-global mode control plane (M17):
+// whether per-route mode overrides and per-path defaults survive restarts (and,
+// when storage.redis.distributed is also on, propagate across the cluster).
+// Default off — the registry is purely in-memory, byte-identical to pre-M17.
+type ControlPlane struct {
+	// Durable persists the mode registry (drift demotions, dashboard kill-switches)
+	// to the configured L2 and replays it at boot. With storage.redis.distributed
+	// it also broadcasts changes over the agentcache.modes bus channel. Without
+	// distributed it is restart-durability on bbolt with no cross-instance leg.
+	Durable bool `yaml:"durable"`
 }
 
 // Validity configures the cacheability gate (M15): which successful upstream
@@ -322,6 +335,7 @@ func Default() Config {
 			Enabled: true, RejectEmptyContent: true, RejectTruncated: true,
 			RejectSafety: true, RejectSoftError: true,
 		},
+		ControlPlane: ControlPlane{Durable: false},
 	}
 }
 

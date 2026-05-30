@@ -27,6 +27,22 @@ storage:
     addr: "" # e.g. localhost:6379
     distributed: false # opt-in multi-instance mode (shared L2 + pub/sub)
 
+# Durable + cluster-global mode control plane (M17). When durable, per-route mode
+# overrides (drift auto-demotes) and per-path defaults (dashboard kill-switches)
+# are persisted to the L2 and replayed at boot — so a demotion/kill-switch is NOT
+# lost on restart. With storage.redis.distributed also on, changes additionally
+# broadcast across the cluster over the `agentcache.modes` bus channel (a peer's
+# demotion takes effect everywhere, not just one pod). Default off (purely
+# in-memory). Fails toward the in-memory registry on any backend error.
+# NOTE: once durable state exists, the persisted snapshot is authoritative for
+# modes — change them via the dashboard (which persists), not by editing this file.
+# Cluster propagation is best-effort eventual consistency (no consensus layer):
+# concurrent CONFLICTING writes to one route from different nodes may briefly
+# diverge until the next write/restart; durable state is authoritative on restart.
+# Drift auto-demotes converge safely (all nodes demote to the same value).
+control_plane:
+  durable: false
+
 embedder:
   # provider: bag (default) is the dependency-free lexical baseline (token
   # overlap, NOT meaning). provider: onnx runs real all-MiniLM-L6-v2 but requires

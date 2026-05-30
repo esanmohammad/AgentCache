@@ -31,6 +31,11 @@ const (
 	vecChannel        = "agentcache.vec"
 )
 
+// ModesChannel is the bus channel the durable control plane (M17,
+// internal/controlplane) uses to broadcast per-route mode deltas across a
+// cluster. It is exported because the controlplane package lives outside store.
+const ModesChannel = "agentcache.modes"
+
 // Bus is a minimal publish/subscribe abstraction over a message broker. It is
 // implemented by RedisBus and is the only broker surface the rest of the system
 // depends on, so an in-memory fake can stand in for tests that do not need a

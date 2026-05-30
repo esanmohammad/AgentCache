@@ -25,6 +25,7 @@ import (
 	"agentcache/internal/cache/validity"
 	"agentcache/internal/classifier"
 	"agentcache/internal/config"
+	"agentcache/internal/controlplane"
 	"agentcache/internal/cost"
 	"agentcache/internal/dashboard"
 	"agentcache/internal/embed"
@@ -205,12 +206,63 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// explicitly allowed (M14): paraphrases miss and a one-token negation can
 	// false-hit, so a live serve off the baseline is unsafe. Demotes to shadow.
 	enforceEmbedderSafety(emb, modesReg, cfg.Embedder.AllowBagLive, log)
+	// Serve-TIME enforcement of the same invariant (M22.6): on the bag baseline
+	// without allow_bag_live, the semantic lane must NEVER serve a live hit, even if
+	// a config edit, a dashboard toggle, or a hydrated/broadcast control-plane
+	// override (M17) flips the route to live. The boot demotion above is a UX signal;
+	// this is the durable guarantee (it survives any later mode change). Shadow
+	// observation is unaffected.
+	if !cfg.Embedder.AllowBagLive {
+		if d, ok := emb.(embed.Described); !ok || d.Kind() == embed.KindBag {
+			if sp, ok := semanticPath.(*semantic.Path); ok {
+				sp.SetRefuseLiveServe(true)
+			}
+		}
+	}
 	// Optional negation/antonym serve veto (M14, default off).
 	if cfg.Routes.Semantic.NegationGuard {
 		if sp, ok := semanticPath.(*semantic.Path); ok {
 			sp.SetNegationGuard(true)
 		}
 	}
+
+	// Durable + cluster-global control plane (M17, default off). Installed AFTER
+	// enforceEmbedderSafety so that guard's per-instance semantic demotion is local
+	// (cp is still nil) and never broadcast cluster-wide. Hydrate runs here (before
+	// serving) since run() has no post-Listen hook: it replays persisted overrides
+	// ON TOP of the config-seeded defaults, so a persisted drift demotion / kill
+	// switch wins over a config-live default while untouched routes keep theirs.
+	// kv is the durable store (shared Redis in distributed mode, local bbolt
+	// otherwise); bus is non-nil only in distributed mode (the cross-instance leg).
+	// All failures fall back to the in-memory registry — never fatal.
+	if cfg.ControlPlane.Durable {
+		cp := controlplane.New(kv, bus, modesReg, log)
+		modesReg.SetControlPlane(cp)
+		// Bounded retry: a persisted kill-switch/demotion is a SAFETY override, so a
+		// transient L2 blip at restart must not silently drop it and fall back to the
+		// (possibly live) config defaults. Retry a few times before giving up. A fresh
+		// store (no state) returns nil immediately, so this only loops on a real
+		// backend read error. Note: live cross-instance propagation is best-effort
+		// (see internal/controlplane docs) — durable state is authoritative on restart.
+		var herr error
+		for attempt := 1; attempt <= 3; attempt++ {
+			if herr = modesReg.Hydrate(); herr == nil {
+				break
+			}
+			log.Warn("control-plane hydrate attempt failed", "attempt", attempt, "err", herr)
+			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+		}
+		if herr != nil {
+			log.Warn("control-plane hydrate failed after retries; using config-seeded defaults", "err", herr)
+		}
+		if bus != nil {
+			if lerr := cp.Listen(ctx); lerr != nil {
+				log.Warn("control-plane listen failed; degrading to local-only durability", "err", lerr)
+			}
+		}
+		log.Info("durable control plane enabled", "distributed", bus != nil)
+	}
+
 	cls := classifier.New(modesReg)
 	group := coalesce.New()
 

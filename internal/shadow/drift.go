@@ -118,6 +118,9 @@ func (d *Detector) Check(route Route) {
 	// being live right now, so shadow/off routes are left untouched.
 	if !d.fired[route] {
 		if r, cnt := d.rec.MatchRate(route); cnt >= d.minSupport && r < d.bar && live {
+			// modes.Set is control-plane-aware (M17): when a durable control plane is
+			// installed, this demotion is persisted (survives restart) and broadcast
+			// across the cluster automatically — no change needed here.
 			d.modes.Set(route.Path, route.Provider, route.Tenant, cache.ModeShadow)
 			d.fired[route] = true
 			demoted = true

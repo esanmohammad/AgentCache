@@ -253,6 +253,18 @@ fails closed (not mounted when auth is on but no token is configured). A proxy
 key is never forwarded upstream — the real provider credential is substituted
 into **every** credential slot the client used.
 
+By default that registry is in-process and amnesiac (a drift demotion or
+kill-switch is lost on restart and is per-pod in a cluster). With
+`control_plane.durable` (M17, off by default) the registry gains a
+`cache.ControlPlane` seam: every mutation is persisted to L2 under a single
+`acmode:state` snapshot and replayed at boot via `Hydrate` (overlaying — and
+winning over — config-live defaults), and with `storage.redis.distributed` it also
+broadcasts per-route deltas on the `agentcache.modes` bus channel, which peers
+replay locally via `ApplyRemote` (no echo loop). Each entry keeps its full
+`(path, provider, tenant)` triple, so isolation holds across persistence and
+propagation. `internal/controlplane` implements it; the cache package stays
+backend-free behind the seam.
+
 ---
 
 ## 10. Observability

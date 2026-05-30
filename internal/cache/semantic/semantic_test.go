@@ -170,3 +170,28 @@ func TestSemantic_ConcurrentStoreLookupNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestSemantic_RefuseLiveServeVetoesHitButShadowObserves is the M22.6 serve-time
+// bag-baseline veto: with it on, Lookup NEVER serves a hit (even an exact one),
+// but LookupScored (shadow) still finds the candidate so evidence accumulates.
+func TestSemantic_RefuseLiveServeVetoesHitButShadowObserves(t *testing.T) {
+	ctx := context.Background()
+	p := newPath(0.9)
+	text := "how do I rotate my api credentials safely"
+	if err := p.Store(ctx, req("t1", "gpt-4o", text), resp("rotate like so")); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity: without the veto an exact query hits.
+	if _, hit, _ := p.Lookup(ctx, req("t1", "gpt-4o", text)); !hit {
+		t.Fatal("precondition: exact query should hit without the veto")
+	}
+
+	p.SetRefuseLiveServe(true)
+	if _, hit, _ := p.Lookup(ctx, req("t1", "gpt-4o", text)); hit {
+		t.Errorf("refuseLiveServe must turn every Lookup into a miss")
+	}
+	// Shadow still observes the would-be candidate (so the lane keeps learning).
+	if _, score, had, _ := p.LookupScored(ctx, req("t1", "gpt-4o", text)); !had || score <= 0 {
+		t.Errorf("LookupScored must still find the candidate under the veto: had=%v score=%v", had, score)
+	}
+}

@@ -170,7 +170,12 @@ on; opt-in distributed same-key overwrite invalidation), M16 (prefix assist lane
 wired into the non-stream path: real Anthropic `cache_control` injection on the
 outbound body only — key/isolation unchanged; OpenAI/Gemini honest no-ops;
 `prefix_confirmed`/`prefix_injected` metrics; explicit Gemini `cachedContent`
-deferred).
+deferred), M17 (durable + cluster-global control plane, default off: `cache.Modes`
+mutators persist+broadcast via the `cache.ControlPlane` seam; `internal/controlplane`
+persists the whole registry snapshot under `acmode:state` and replays peers' deltas
+via `ApplyRemote` (local-only, no echo); `Hydrate` overlays persisted state on the
+config-seeded defaults so a drift demotion / kill-switch survives restart and, with
+`storage.redis.distributed`, propagates cluster-wide; `control_plane.durable`).
 
 **Known roadmap gaps (what the docs must NOT overstate):**
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
@@ -187,7 +192,19 @@ deferred).
   prefix_injected` metric gap is expected, not a bug. The prefix lane never serves
   from cache. **Explicit Gemini `cachedContent` is NOT built** (synchronous remote
   resource lifecycle on the hot path is unsafe; deferred — still roadmap).
-- Not yet built: durable/cluster control plane (M17), encryption-at-rest / PII
+- The **control plane is durable + cluster-global when enabled (M17)**: with
+  `control_plane.durable`, drift demotions and dashboard kill-switches persist to L2
+  and replay at boot (`Hydrate`), winning over config-live defaults; with
+  `storage.redis.distributed` they also propagate cluster-wide. Default off
+  (in-memory). NOTE: once durable state exists, the persisted snapshot — not the
+  config file — is authoritative for modes. Cluster propagation is best-effort
+  eventual consistency (no consensus layer; concurrent conflicting cross-node writes
+  to one route may transiently diverge until the next write/restart — drift demotes
+  converge safely; durable state is authoritative on restart). The bag-baseline
+  serve veto (`semantic.Path.SetRefuseLiveServe`, the M22.6 serve-time gate) now
+  refuses live semantic on the bag baseline regardless of any mode flip — so a
+  hydrated/broadcast live-semantic override can NOT re-enable unsafe serving.
+- Not yet built: encryption-at-rest / PII
   redaction / purge API / in-binary TLS (M18), tracing/audit (M19),
   quota+sampling-budget hardening (M20), benchmark credibility (M21), explicit
   Gemini `cachedContent` (M16 follow-on). See PLAN_V2 §6 for cross-cutting backstops

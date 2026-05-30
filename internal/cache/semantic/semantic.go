@@ -87,6 +87,16 @@ type Path struct {
 	// never affects LookupScored (shadow). Read-only after wiring.
 	negationGuard bool
 
+	// refuseLiveServe, when true, makes Lookup NEVER serve a hit regardless of the
+	// route mode — the serve-TIME enforcement of the bag-baseline safety invariant
+	// (M22.6). Set when the embedder is the lexical bag baseline and allow_bag_live
+	// is off, so that a mode flip from ANY source (config, dashboard, or a hydrated/
+	// broadcast control-plane override — M17) can never re-enable unsafe live serving
+	// on the baseline. The boot-time mode demotion (enforceEmbedderSafety) is a UX
+	// signal; this is the guarantee. LookupScored (shadow) is unaffected, so the lane
+	// keeps accumulating evidence. Read-only after wiring.
+	refuseLiveServe bool
+
 	mu      sync.Mutex
 	corpora map[string]*corpus
 
@@ -143,6 +153,14 @@ func (p *Path) SetTTLController(c cache.TTLController) { p.ttlCtl = c }
 // SetNegationGuard enables the default-off negation/antonym serve veto (M14). It
 // only ever turns a hit into a miss (fail toward forwarding). Wiring-time only.
 func (p *Path) SetNegationGuard(on bool) { p.negationGuard = on }
+
+// SetRefuseLiveServe enforces the bag-baseline serve veto (M22.6): when on, Lookup
+// returns a miss for every request, so the semantic lane can be promoted to live in
+// the mode registry yet still never SERVE on the lexical baseline. It is the durable
+// counterpart to the boot-time demotion — immune to a mode flip from config, the
+// dashboard, or a hydrated/broadcast control-plane override. Shadow (LookupScored)
+// still observes. Wiring-time only.
+func (p *Path) SetRefuseLiveServe(on bool) { p.refuseLiveServe = on }
 
 // effectiveTTL returns the per-route TTL for req, falling back to the static
 // configured TTL when no controller is wired (the default).
@@ -202,6 +220,11 @@ var _ cache.Scored = (*Path)(nil)
 // Lookup selects the best candidate for req (cosine-only or hybrid) and returns
 // the stored response when its cosine similarity meets the threshold.
 func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*provider.CanonicalResponse, bool, error) {
+	// Serve-time bag-baseline veto (M22.6): never serve a live hit on the lexical
+	// baseline, whatever the route mode says. Shadow still observes via LookupScored.
+	if p.refuseLiveServe {
+		return nil, false, nil
+	}
 	id, resp, cos, had, c, err := p.bestCandidate(ctx, req)
 	if err != nil || !had {
 		return nil, false, err
