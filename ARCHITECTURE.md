@@ -52,8 +52,8 @@ flowchart TB
     direction LR
     L1["coalesce<br/>singleflight"]
     L2["tool<br/>exact · JCS · RawHash"]
-    L3["prefix<br/>Pattern 1 native-cache assist"]
-    L4["semantic<br/>Tier 3: cosine + BM25 + RRF + reranker"]
+    L3["prefix<br/>detection-only today · injection: roadmap (PLAN_V2 M16)"]
+    L4["semantic<br/>Tier 3: cosine + BM25 + RRF + reranker<br/>lexical bag embedder today · real model: roadmap (M14)"]
   end
 
   LANES --> STORE
@@ -84,7 +84,7 @@ flowchart TB
 | `internal/classifier` | Ordered, first-match, side-effect-free lane selection; reads the live mode registry. |
 | `internal/cache` | `Path`/`Scored`/`Mode` contracts; the runtime `Modes` registry; lanes in subpackages (`coalesce`, `tool`, `prefix`, `semantic`) + `jcs` + `keying`. |
 | `internal/store` | `KV` (L1 ristretto / L2 bbolt / Redis) + `VectorIndex` (brute-force) + the distributed tier (`Distributed`, `Bus`, `RedisVectorReplicator`). |
-| `internal/embed` | `Embedder` interface + a dependency-free feature-hashing baseline (`Bag`); ONNX MiniLM is the production upgrade. |
+| `internal/embed` | `Embedder` interface + a dependency-free feature-hashing baseline (`Bag`, the only embedder shipped — lexical overlap, not meaning); a real ONNX/remote embedder is roadmap (PLAN_V2 M14). |
 | `internal/shadow` | The whole learning/safety layer: divergence recorder, threshold learner, adaptive TTL, drift detector, and Patterns 4/5/6. |
 | `internal/auth` | Passthrough + proxy-key authentication, the proxy-key `KeyStore`, per-tenant `QuotaLimiter`, upstream-credential rewriting. |
 | `internal/cost` | LiteLLM-format price engine + `$`/token-saved estimation. |

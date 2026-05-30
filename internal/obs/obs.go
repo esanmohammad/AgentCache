@@ -47,6 +47,9 @@ type Metrics struct {
 	InFlight prometheus.Gauge
 	// RejectedInFlight counts requests shed by the in-flight concurrency limiter.
 	RejectedInFlight prometheus.Counter
+	// PriceReloads counts model-price reloads by result (ok|error); a signal that
+	// the cost-refresh ticker is alive and whether reloads succeed.
+	PriceReloads *prometheus.CounterVec
 
 	reg *prometheus.Registry
 }
@@ -103,6 +106,10 @@ func NewMetrics() *Metrics {
 			Name: "rejected_in_flight_total",
 			Help: "Requests shed by the in-flight concurrency limiter.",
 		}),
+		PriceReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "price_reloads_total",
+			Help: "Model price reloads, labelled by result (ok|error).",
+		}, []string{"result"}),
 		reg: reg,
 	}
 
@@ -117,6 +124,7 @@ func NewMetrics() *Metrics {
 		m.ShadowDivergence,
 		m.InFlight,
 		m.RejectedInFlight,
+		m.PriceReloads,
 	)
 
 	return m

@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
@@ -9,6 +10,14 @@ import (
 
 	"agentcache/internal/cache"
 )
+
+// KeyAdmin is the runtime proxy-key management seam (M13), satisfied by
+// auth.KeyStore. It is defined here (not imported from auth) so the dashboard
+// stays decoupled from the auth package's Record type. nil = key admin disabled.
+type KeyAdmin interface {
+	Mint(ctx context.Context, key, tenant, upstreamKey string, quotaPerMin int) error
+	Revoke(ctx context.Context, key string) error
+}
 
 //go:embed index.html
 var indexHTML []byte
@@ -20,6 +29,7 @@ type Server struct {
 	stats     *Stats
 	modes     *cache.Modes
 	authorize func(*http.Request) bool
+	keys      KeyAdmin // nil = /api/keys returns 404 (proxy_keys mode only)
 	mux       *http.ServeMux
 }
 
@@ -34,9 +44,14 @@ func NewServer(stats *Stats, modes *cache.Modes, authorize func(*http.Request) b
 	s := &Server{stats: stats, modes: modes, authorize: authorize, mux: http.NewServeMux()}
 	s.mux.HandleFunc("/api/stats", s.guard(s.handleStats))
 	s.mux.HandleFunc("/api/modes", s.guard(s.handleModes))
+	s.mux.HandleFunc("/api/keys", s.guard(s.handleKeys))
 	s.mux.HandleFunc("/", s.guard(s.handleIndex))
 	return s
 }
+
+// SetKeyAdmin enables the runtime proxy-key API (M13). It is wired only in
+// proxy_keys mode; left unset, /api/keys returns 404 (fail closed). Wiring-time.
+func (s *Server) SetKeyAdmin(k KeyAdmin) { s.keys = k }
 
 // Handler returns the dashboard's router, intended to be mounted under the base
 // path (e.g. chi r.Mount("/_ac", srv.Handler())), which strips the prefix so the
@@ -107,6 +122,62 @@ func (s *Server) handleModes(w http.ResponseWriter, r *http.Request) {
 			s.modes.Set(cache.Name(ch.Path), ch.Provider, ch.Tenant, mode)
 		}
 		writeJSON(w, http.StatusOK, s.modes.Snapshot())
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// keyReq is the POST /api/keys body (mint) and DELETE /api/keys body (revoke).
+type keyReq struct {
+	Key         string `json:"key"`
+	Tenant      string `json:"tenant"`
+	UpstreamKey string `json:"upstream_key"`
+	QuotaPerMin int    `json:"quota_per_min"`
+}
+
+// handleKeys mints (POST) and revokes (DELETE) proxy keys. It is gated by the
+// same token authorizer as the rest of the dashboard and is only reachable when
+// a KeyAdmin is wired (proxy_keys mode); otherwise it is 404 (fail closed). A
+// mint with an empty key/tenant/upstream_key is rejected (a record without an
+// upstream key could only ever forward the client's proxy key upstream).
+func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		http.Error(w, "key admin disabled (proxy_keys mode only)", http.StatusNotFound)
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		var k keyReq
+		if err := json.NewDecoder(r.Body).Decode(&k); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if k.Key == "" || k.Tenant == "" || k.UpstreamKey == "" {
+			http.Error(w, "key, tenant, and upstream_key are required", http.StatusBadRequest)
+			return
+		}
+		if err := s.keys.Mint(r.Context(), k.Key, k.Tenant, k.UpstreamKey, k.QuotaPerMin); err != nil {
+			http.Error(w, "mint failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tenant": k.Tenant})
+	case http.MethodDelete:
+		key := r.URL.Query().Get("key")
+		if key == "" {
+			var k keyReq
+			if err := json.NewDecoder(r.Body).Decode(&k); err == nil {
+				key = k.Key
+			}
+		}
+		if key == "" {
+			http.Error(w, "key is required (?key= or JSON body)", http.StatusBadRequest)
+			return
+		}
+		if err := s.keys.Revoke(r.Context(), key); err != nil {
+			http.Error(w, "revoke failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

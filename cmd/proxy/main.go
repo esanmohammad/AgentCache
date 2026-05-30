@@ -44,6 +44,12 @@ func main() {
 		log.Error("load config", "err", err)
 		os.Exit(1)
 	}
+	// Boot capability self-check (M13): warn loudly when config advertises a
+	// capability the binary does not provide (e.g. an ONNX model path while the
+	// bag baseline is in use). "bag" is the only embedder built today.
+	for _, msg := range config.Warnings(cfg, "bag") {
+		log.Warn("config capability check", "warning", msg)
+	}
 
 	srv, _, shutdown, err := buildServer(cfg, log)
 	if err != nil {
@@ -229,6 +235,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// proxy_keys mode the proxy resolves a minted key to a tenant + the real
 	// upstream credential (substituted before forwarding) and enforces a per-tenant
 	// request quota.
+	var keyAdmin dashboard.KeyAdmin // non-nil only in proxy_keys mode (enables /api/keys)
 	if cfg.Auth.Mode == "proxy_keys" {
 		ks := auth.NewKeyStore(kv)
 		for _, k := range cfg.Auth.Keys {
@@ -237,6 +244,7 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 			}
 		}
 		h.SetAuth(auth.NewProxyKeyAuth(ks), auth.NewQuotaLimiter(time.Minute))
+		keyAdmin = ks
 		log.Info("proxy-key auth enabled", "seeded_keys", len(cfg.Auth.Keys))
 	}
 
@@ -258,6 +266,17 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		} else {
 			log.Info("model prices loaded", "path", cfg.Cost.PricesPath)
 		}
+		// Reload prices on the configured interval (M13) so $-saved stays current
+		// without a restart. Fail-safe: a bad reload keeps the prior prices.
+		costEngine.RefreshLoop(ctx, cfg.Cost.PricesPath, cfg.Cost.Refresh.D(),
+			func(rerr error) {
+				log.Warn("refresh model prices (keeping previous)", "err", rerr)
+				metrics.PriceReloads.WithLabelValues("error").Inc()
+			},
+			func() {
+				log.Info("model prices refreshed", "path", cfg.Cost.PricesPath)
+				metrics.PriceReloads.WithLabelValues("ok").Inc()
+			})
 	}
 	// Dashboard stats collector (PLAN.md §13): in-memory hit-rate/$-saved aggregate.
 	stats := dashboard.NewStats(200)
@@ -307,6 +326,11 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 				authz = dashboard.TokenAuthorizer(cfg.Dashboard.Token)
 			}
 			ds := dashboard.NewServer(stats, modesReg, authz)
+			// Runtime proxy-key mint/revoke (M13) is available only in proxy_keys
+			// mode; in passthrough keyAdmin is nil so /api/keys returns 404.
+			if keyAdmin != nil {
+				ds.SetKeyAdmin(keyAdmin)
+			}
 			// chi.Mount does not rewrite the path for a plain http.Handler, so strip
 			// the base prefix ourselves before the dashboard's internal ServeMux. A
 			// bare base (no trailing slash) is redirected to base+"/" so the SPA

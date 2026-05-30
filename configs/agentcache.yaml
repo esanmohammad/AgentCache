@@ -1,6 +1,10 @@
 # AgentCache configuration (PLAN.md §16).
 # All fields are optional; anything omitted falls back to the built-in defaults
 # in config.Default(). Durations accept Go duration strings (e.g. 5m, 1h, 24h).
+# Unknown keys are rejected at load (a typo fails loudly rather than silently
+# leaving a feature off).
+schema_version: 1
+
 server:
   addr: ":8080"
   # Production hardening (M11). There is deliberately NO write_timeout: a global

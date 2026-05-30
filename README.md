@@ -65,8 +65,17 @@ and tenant.
 |---|---|---|---|
 | **Coalesce** | in-flight dedup | zero | N identical concurrent requests collapse to **one** upstream call. |
 | **Tool** | exact | zero | Identical tool call + unchanged schema → byte-exact replay (JCS-canonicalized, RFC 8785). |
-| **Prefix** | native-cache assist | zero | Detects stable prompt prefixes and drives the provider's *own* prompt cache (Anthropic `cache_control`, Gemini `cachedContent`, OpenAI auto-prefix). |
-| **Semantic** | Tier 3 | gated | Embedding + BM25 retrieval, RRF fusion, a feature reranker, and a **confidence gate** — serves a near-duplicate only above a calibrated similarity threshold. |
+| **Prefix** | native-cache assist | zero | **Detects** stable prompt prefixes today. Actively driving the provider's *own* prompt cache (Anthropic `cache_control`, Gemini `cachedContent`) is **roadmap** ([PLAN_V2 M16](./PLAN_V2.md)); OpenAI prefix caching is automatic upstream regardless. |
+| **Semantic** | Tier 3 | gated | Embedding + BM25 retrieval, RRF fusion, a feature reranker, and a **confidence gate** — serves a near-duplicate only above a calibrated similarity threshold.¹ |
+
+> ¹ The shipped embedder is a dependency-free **lexical baseline** (feature
+> hashing — captures token overlap, not meaning), so today the semantic lane is
+> closest to a paraphrase-tolerant *near-exact* matcher and defaults to `shadow`
+> (it observes, it doesn't serve). A real sentence embedder drops in behind the
+> same interface — that's [PLAN_V2 M14](./PLAN_V2.md), the work that makes
+> "semantic" mean meaning. Of the four rows, **Tool** and **Semantic** are the
+> two that classify-and-serve; **Coalesce** is an in-flight wrapper and **Prefix**
+> is detection-only today.
 
 ---
 
@@ -76,9 +85,9 @@ and tenant.
   permanent **shadow sample**: a fraction of live hits are re-checked against the
   real upstream. A **threshold learner** finds the lowest similarity that still
   clears your target match-rate; an **adaptive TTL** keeps projected FP under
-  budget; and **drift auto-demote** reverts a live route to shadow the instant its
-  match-rate slips — the cache fails *toward forwarding*, never toward wrong
-  answers.
+  budget (opt-in `learning.adaptive_ttl`); and **drift auto-demote** reverts a
+  live route to shadow the instant its match-rate slips — the cache fails *toward
+  forwarding*, never toward wrong answers.
 - **Tenant isolation is structural.** No request can ever be served another
   tenant's response. Keys are length-prefixed and salted by `(tenant, provider,
   model)`; each semantic namespace has its own index. A proxy key is never
@@ -114,7 +123,8 @@ and Gemini.
 - **Prometheus** `/metrics`: `cache_hit_ratio`, `fp_rate`, `tokens_saved_total`,
   `usd_saved_total`, `proxy_latency_seconds`, and more.
 - **`X-AgentCache`** header on every response (`hit` / `miss` / `passthrough`).
-- **Cost engine** loads LiteLLM-format prices (refreshable, never hardcoded) so
+- **Cost engine** loads LiteLLM-format prices and **reloads them on the configured
+  interval** (fail-safe — a bad reload keeps the prior prices), never hardcoded, so
   the dollars-saved number is real.
 
 ---
@@ -169,6 +179,8 @@ the dashboard you already have. (No payloads are retained beyond cache TTL.)
 - **[ARCHITECTURE.md](./ARCHITECTURE.md)** — the system map and diagrams.
 - **[CODE_FLOW.md](./CODE_FLOW.md)** — how a request moves through the code.
 - **[PLAN.md](./PLAN.md)** — the full design, provider details, and milestones.
+- **[PLAN_V2.md](./PLAN_V2.md)** — the remediation & production-hardening roadmap
+  (M11–M22): what's real today, what's roadmap, and how each gap gets closed.
 - **[CLAUDE.md](./CLAUDE.md)** — contributor/agent guidance and invariants.
 - **[bench/README.md](./bench/README.md)** — the benchmark harness (synthetic +
   live), and the checked-in [synthetic](./bench/REPORT.md) and
@@ -184,6 +196,13 @@ safety layer, the risky patterns (live tool-selection, reasoning normalization,
 failure cache), streaming, distributed + multi-tenant auth, the cost engine +
 dashboard, and the benchmark harness. `go test -race ./...` green; tenant
 isolation enforced and tested.
+
+**Production-hardening underway** ([PLAN_V2.md](./PLAN_V2.md)): **M11** (graceful
+shutdown, server timeouts, `/readyz`, body cap, overload limits), **M12** (adaptive
+TTL wired into the live store path), and **M13** (cost-price refresh, runtime
+proxy-key API, strict config validation, and a boot self-check + this honesty pass)
+are done. Next on the path: a real semantic embedder (M14) and the cacheability
+gate (M15). The plan is explicit about what's real today vs roadmap.
 
 ### Proven on real provider APIs
 

@@ -149,13 +149,33 @@ bench/{REPORT,LIVE_REPORT}.md  checked-in sample benchmark runs
 
 ## Status
 
-All milestones M0–M10 **plus M1** are complete and committed on `m0-baseline`
+Milestones M0–M10 **plus M1** are complete and committed on `m0-baseline`
 (spine, zero-risk lanes, adapters, semantic, hybrid, shadow/learning, risky
 patterns, streaming, distributed + auth, cost + dashboard, and the benchmark
 harness). Two bench entrypoints: `cmd/bench` (synthetic, network-free, exact FP)
 and `cmd/livebench` (real Anthropic/Gemini/OpenCode APIs, LLM-judged FP — keys
 from `~/.anvil/.env`, never logged). Sample reports in `bench/REPORT.md` and
 `bench/LIVE_REPORT.md`.
+
+**Production-hardening ([PLAN_V2.md](./PLAN_V2.md)) — done so far:** M11 (graceful
+shutdown, server timeouts, `/readyz`, body cap, in-flight + upstream limits — all
+default-off), M12 (adaptive TTL wired into the tool & semantic store path,
+`learning.adaptive_ttl`, default off), M13 (cost-price refresh ticker, runtime
+proxy-key mint/revoke at `/api/keys` in proxy_keys mode, strict-unknown-key config
+validation, boot self-check + a docs honesty pass).
+
+**Known roadmap gaps (what the docs must NOT overstate):**
+- The shipped semantic embedder is the **lexical bag-of-words baseline**
+  (`embed.NewBag`), not a real model — paraphrase matching is limited; ONNX/remote
+  is M14. Semantic ships in `shadow` by default.
+- The **prefix lane is detection-only**: all `InjectPrefixCache` are no-ops and the
+  detector is unwired; native-cache injection is M16. (`routes.prefix.mode=live`
+  triggers a boot self-check warning today.)
+- Not yet built: cacheability gate (M15), durable/cluster control plane (M17),
+  encryption-at-rest / PII redaction / purge API / in-binary TLS (M18),
+  tracing/audit (M19), quota+sampling-budget hardening (M20), benchmark credibility
+  (M21). See PLAN_V2 §6 for cross-cutting backstops (CI deps-purity, cache-format
+  versioning, etc.).
 
 The live bench surfaced (and fixed) a real proxy bug: `buildUpstream` must strip
 `Accept-Encoding`, or a gzip-negotiating client makes the upstream return a

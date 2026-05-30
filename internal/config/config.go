@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"time"
@@ -11,17 +12,20 @@ import (
 
 // Config is the root configuration tree.
 type Config struct {
-	Server    Server              `yaml:"server"`
-	Storage   Storage             `yaml:"storage"`
-	Embedder  Embedder            `yaml:"embedder"`
-	Cost      Cost                `yaml:"cost"`
-	Providers map[string]Provider `yaml:"providers"`
-	Routes    Routes              `yaml:"routes"`
-	Patterns  Patterns            `yaml:"patterns"`
-	Learning  Learning            `yaml:"learning"`
-	Auth      Auth                `yaml:"auth"`
-	Tenancy   Tenancy             `yaml:"tenancy"`
-	Dashboard Dashboard           `yaml:"dashboard"`
+	// SchemaVersion lets a future loader migrate or reject an incompatible config
+	// (currently advisory; 0 = unset). See Load's strict unknown-key rejection.
+	SchemaVersion int                 `yaml:"schema_version,omitempty"`
+	Server        Server              `yaml:"server"`
+	Storage       Storage             `yaml:"storage"`
+	Embedder      Embedder            `yaml:"embedder"`
+	Cost          Cost                `yaml:"cost"`
+	Providers     map[string]Provider `yaml:"providers"`
+	Routes        Routes              `yaml:"routes"`
+	Patterns      Patterns            `yaml:"patterns"`
+	Learning      Learning            `yaml:"learning"`
+	Auth          Auth                `yaml:"auth"`
+	Tenancy       Tenancy             `yaml:"tenancy"`
+	Dashboard     Dashboard           `yaml:"dashboard"`
 }
 
 type Server struct {
@@ -289,7 +293,12 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("read config %q: %w", path, err)
 	}
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
+	// Strict decoding (M22.5): reject unknown keys so a fat-fingered field (e.g. a
+	// mistyped security toggle) fails loudly at boot instead of silently leaving a
+	// feature off. Decodes onto the already-defaulted cfg, overlaying present keys.
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	return cfg, nil

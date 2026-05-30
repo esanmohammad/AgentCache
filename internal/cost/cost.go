@@ -1,15 +1,18 @@
 // Package cost estimates the dollar value of cache hits (PLAN.md §15). Prices are
-// loaded from a LiteLLM-format model_prices JSON (refreshable, anti-staleness)
-// and seeded with the table verified in PLAN.md §0a so the proxy reports useful
+// loaded from a LiteLLM-format model_prices JSON and reloaded on the configured
+// interval via RefreshLoop (fail-safe: a bad reload keeps the prior prices), and
+// seeded with the table verified in PLAN.md §0a so the proxy reports useful
 // numbers out of the box. Never hardcode prices in adapters — they live here.
 package cost
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
 	"sync"
+	"time"
 
 	"agentcache/internal/provider"
 )
@@ -74,21 +77,21 @@ type liteLLMEntry struct {
 	CacheCreationInputTokenCost *float64 `json:"cache_creation_input_token_cost"`
 }
 
-// LoadFile overlays prices from a LiteLLM-format JSON file onto the seed table.
-// Entries in the file win; models only in the seed table are retained. A
+// parseFile reads and decodes a LiteLLM-format JSON price file into a price map
+// WITHOUT touching the live table. Parsing into a temp map first is what makes a
+// refresh fail-safe: a bad/partial file never clobbers good prices. A
 // "sample_spec" key (LiteLLM ships one) and entries without an input cost are
 // skipped. Already-per-token values are used as-is.
-func (e *Engine) LoadFile(path string) error {
+func (e *Engine) parseFile(path string) (map[string]Price, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("cost: read prices %q: %w", path, err)
+		return nil, fmt.Errorf("cost: read prices %q: %w", path, err)
 	}
 	var raw map[string]liteLLMEntry
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return fmt.Errorf("cost: parse prices %q: %w", path, err)
+		return nil, fmt.Errorf("cost: parse prices %q: %w", path, err)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	out := make(map[string]Price, len(raw))
 	for model, ent := range raw {
 		if model == "sample_spec" || ent.InputCostPerToken == nil {
 			continue
@@ -103,9 +106,63 @@ func (e *Engine) LoadFile(path string) error {
 		if ent.CacheCreationInputTokenCost != nil {
 			p.CacheWritePerToken = *ent.CacheCreationInputTokenCost
 		}
+		out[model] = p
+	}
+	return out, nil
+}
+
+// overlay merges parsed prices into the live table under the lock; entries in m
+// win, models only in the seed table are retained.
+func (e *Engine) overlay(m map[string]Price) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for model, p := range m {
 		e.prices[model] = p
 	}
+}
+
+// LoadFile overlays prices from a LiteLLM-format JSON file onto the seed table.
+func (e *Engine) LoadFile(path string) error {
+	m, err := e.parseFile(path)
+	if err != nil {
+		return err
+	}
+	e.overlay(m)
 	return nil
+}
+
+// RefreshLoop reloads prices from path every `every` until ctx is cancelled,
+// keeping the proxy's $-saved figures current without a restart. It is fail-safe:
+// a tick that cannot parse the file logs via onErr and leaves the live prices
+// untouched (parse into a temp map, overlay only on success). A path of "" or a
+// non-positive interval starts no goroutine. Call once at boot with the
+// process-lifetime context.
+func (e *Engine) RefreshLoop(ctx context.Context, path string, every time.Duration, onErr func(error), onOK func()) {
+	if path == "" || every <= 0 {
+		return
+	}
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m, err := e.parseFile(path)
+				if err != nil {
+					if onErr != nil {
+						onErr(err)
+					}
+					continue
+				}
+				e.overlay(m)
+				if onOK != nil {
+					onOK()
+				}
+			}
+		}
+	}()
 }
 
 // versionSuffix matches a trailing date/version qualifier that providers append

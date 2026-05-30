@@ -64,6 +64,10 @@ The returned `http.HandlerFunc` runs this sequence:
 - `dec := h.cls.Classify(req)` (`classifier.go`): `hasTools(req) && recentToolUse(req)`
   → `PathTool`, else `PathSemantic`. `dec.Mode` is resolved live from
   `modesReg.Mode(path, provider, tenant)`. `p := h.paths[dec.Path]`.
+  - Note: the `paths` map holds only `PathTool` and `PathSemantic` — those are the
+    two classify-and-serve lanes. The prefix lane is detection-only and **not wired
+    into the request path** today (its `InjectPrefixCache` adapters are no-ops);
+    native-cache injection is roadmap (PLAN_V2 M16).
 
 ### 1d. Streaming branch
 - `isStream, isSSE := ad.(provider.StreamPath).StreamKind(path, rawQuery)` (Gemini
@@ -215,10 +219,15 @@ distributed mode. `Inject` applies a peer's pushed vector to an existing corpus.
   `cost.SavedTokens(resp.Usage)` + `cost.Engine.SavedUSD(resp.Model, resp.Usage)`
   increment `metrics.TokensSaved`/`USDSaved` and feed `dashboard.Stats.Record`.
   `cost.Engine.Price` normalizes versioned model ids (strips `-YYYY-MM-DD` etc.).
+- Prices reload on `cfg.Cost.Refresh` via `cost.Engine.RefreshLoop` (M13), started
+  from the process-lifetime context and **fail-safe** — a tick that cannot parse
+  the file keeps the prior prices and bumps `price_reloads_total{result="error"}`.
 - `dashboard.Server` serves the embedded SPA + `GET /api/stats`
   (`Stats.Snapshot`) + `GET/POST /api/modes` (reads/writes the **shared**
-  `cache.Modes` — flips a route mode on the live proxy, no restart). Token-gated
-  via `TokenAuthorizer` (constant-time, empty-token = reject all).
+  `cache.Modes` — flips a route mode on the live proxy, no restart) + `POST/DELETE
+  /api/keys` (M13 runtime proxy-key mint/revoke, wired only in `proxy_keys` mode;
+  404 otherwise). All token-gated via `TokenAuthorizer` (constant-time, empty-token
+  = reject all).
 
 ---
 
