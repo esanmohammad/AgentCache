@@ -190,6 +190,10 @@ learning:
   ttl_max: 1h
   adaptive_ttl: false # size store TTLs from the live shadow match-rate under fp_budget;
   # default off (static ttl). Only acts once a route reaches min_support samples.
+  # Live shadow sampling cost ceiling (M20). The permanent sample re-calls upstream
+  # (billable); these cap how much that costs. 0 = unlimited (today's behavior).
+  sample_route_per_min: 0 # max samples/min per route (soft per-route rate)
+  sample_usd_per_min: 0 # global estimated USD/min budget for sampling (soft)
 
 auth:
   mode: passthrough # or proxy_keys
@@ -202,6 +206,16 @@ auth:
   #     tenant: acme
   #     upstream_key: sk-REAL-openai-key
   #     quota_per_min: 600
+  # Per-tenant request quota (M20). The in-process limiter is a token bucket with a
+  # reaper that bounds the tenant map; distributed turns on a Redis fixed-window
+  # counter (needs storage.redis.distributed) that FAILS OPEN to the in-process
+  # bucket on a Redis error. passthrough_per_min applies a quota in passthrough mode
+  # too (0 = unlimited, the default).
+  quota:
+    window: 1m
+    idle_ttl: 10m # evict a tenant's bucket after this much inactivity
+    distributed: false
+    passthrough_per_min: 0
 
 tenancy:
   namespace_cache: true

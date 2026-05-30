@@ -235,38 +235,6 @@ func TestProxyKeyAuth_FailsClosedOnEmptyUpstream(t *testing.T) {
 	}
 }
 
-func TestQuotaLimiter_FixedWindow(t *testing.T) {
-	q := NewQuotaLimiter(time.Minute)
-	now := time.Unix(1000, 0)
-	q.now = func() time.Time { return now }
-
-	// limit<=0 -> unlimited.
-	for i := 0; i < 100; i++ {
-		if !q.Allow("t1", 0) {
-			t.Fatal("limit 0 must be unlimited")
-		}
-	}
-
-	// limit 3: first 3 allowed, 4th denied.
-	for i := 0; i < 3; i++ {
-		if !q.Allow("t2", 3) {
-			t.Fatalf("request %d should be within quota", i)
-		}
-	}
-	if q.Allow("t2", 3) {
-		t.Fatal("4th request must exceed quota")
-	}
-	// Another tenant is independent.
-	if !q.Allow("t3", 3) {
-		t.Fatal("a different tenant must have its own budget")
-	}
-	// Window reset: advance past the window -> budget refreshes.
-	now = now.Add(61 * time.Second)
-	if !q.Allow("t2", 3) {
-		t.Fatal("quota should reset after the window elapses")
-	}
-}
-
 // TestKeyStore_RejectsColonTenant: a tenant containing the cache-key separator ':'
 // is rejected at mint time, so it can never break the colon-joined tool-lane purge
 // isolation (store.tenantOfKey). Regression for the M18 review finding.

@@ -61,6 +61,16 @@ type Metrics struct {
 	// below PrefixConfirmed for OpenAI/Gemini by design — their prefix caching is
 	// automatic, so the adapter injects nothing and only Anthropic is rewritten.
 	PrefixInjected *prometheus.CounterVec
+	// QuotaDenied counts requests rejected by the per-tenant quota limiter (M20),
+	// labelled by auth mode (passthrough|proxy_keys).
+	QuotaDenied *prometheus.CounterVec
+	// SampleSpendUSD is the cumulative estimated USD spent on permanent live shadow
+	// sampling (billable upstream re-calls) — the meter the sampling cost ceiling
+	// caps (M20).
+	SampleSpendUSD prometheus.Counter
+	// SampleDenied counts live shadow samples the sampling governor declined for
+	// exceeding the per-route rate or the global USD/min budget (M20).
+	SampleDenied prometheus.Counter
 
 	reg *prometheus.Registry
 }
@@ -133,6 +143,18 @@ func NewMetrics() *Metrics {
 			Name: "prefix_injected_total",
 			Help: "Requests where a native prefix-cache marker was spliced into the outbound body, by provider.",
 		}, []string{"provider"}),
+		QuotaDenied: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "quota_denied_total",
+			Help: "Requests rejected by the per-tenant quota limiter, by auth mode.",
+		}, []string{"mode"}),
+		SampleSpendUSD: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sample_spend_usd_total",
+			Help: "Cumulative estimated USD spent on permanent live shadow sampling.",
+		}),
+		SampleDenied: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sample_denied_total",
+			Help: "Live shadow samples declined by the sampling governor (route rate or USD/min ceiling).",
+		}),
 		reg: reg,
 	}
 
@@ -151,6 +173,9 @@ func NewMetrics() *Metrics {
 		m.Uncacheable,
 		m.PrefixConfirmed,
 		m.PrefixInjected,
+		m.QuotaDenied,
+		m.SampleSpendUSD,
+		m.SampleDenied,
 	)
 
 	return m

@@ -21,6 +21,10 @@ type Config struct {
 	Window          int           // per-route rolling sample capacity
 	TTLMin          time.Duration // adaptive TTL lower bound
 	TTLMax          time.Duration // adaptive TTL upper bound
+	// SampleRoutePerMin / SampleUSDPerMin bound the billable live sampling (M20):
+	// per-route samples/min and global estimated USD/min. Both 0 = unlimited.
+	SampleRoutePerMin int
+	SampleUSDPerMin   float64
 }
 
 // Engine is the shadow/learning facade the proxy talks to. It owns the recorder,
@@ -42,12 +46,42 @@ type Engine struct {
 	audit   *obs.AuditLog // M19 audit trail; nil = no audit (Record is nil-safe)
 
 	sampleRate float64
+	gov        *samplingGovernor // M20 sampling cost ceiling; nil = probabilistic only
+	cost       CostEstimator     // M20 sample-cost estimator; nil = treat samples as free
 }
 
 // SetAudit installs the audit log so a drift auto-demote is recorded as an
 // attributed mode-change event (M19). nil (the default) leaves auditing off.
 // Wiring-time only.
 func (e *Engine) SetAudit(a *obs.AuditLog) { e.audit = a }
+
+// SetSamplingCost installs the cost estimator used to price live shadow samples
+// against the USD/min ceiling (M20). nil leaves samples priced at $0 (the
+// route-rate cap still applies). Wiring-time only.
+func (e *Engine) SetSamplingCost(c CostEstimator) { e.cost = c }
+
+// SampleCostUSD prices a model response's token usage for the sampling budget,
+// using the installed estimator (0 when none is set or the model is unknown). The
+// handler calls it at the sample call site to derive estUSD (and again on the
+// fetched response to record actual spend).
+func (e *Engine) SampleCostUSD(model string, u provider.Usage) float64 {
+	if e.cost == nil {
+		return 0
+	}
+	return e.cost.SavedUSD(model, u)
+}
+
+// RecordSampleSpend records the actual USD a completed live sample cost: it feeds
+// the governor's rolling USD/min budget and the cumulative SampleSpendUSD metric.
+// Safe with a nil governor (meters spend without enforcing a ceiling).
+func (e *Engine) RecordSampleSpend(usd float64) {
+	if e.gov != nil {
+		e.gov.recordSpend(usd)
+	}
+	if e.metrics != nil && usd > 0 {
+		e.metrics.SampleSpendUSD.Add(usd)
+	}
+}
 
 // NewEngine wires the learning subsystem from cfg. modes is the runtime mode
 // registry the drift detector demotes through; metrics and log may be nil.
@@ -62,6 +96,7 @@ func NewEngine(cfg Config, modes *cache.Modes, metrics *obs.Metrics, log *slog.L
 		metrics:    metrics,
 		log:        log,
 		sampleRate: cfg.LiveSampleRate,
+		gov:        newSamplingGovernor(cfg.SampleRoutePerMin, cfg.SampleUSDPerMin),
 	}
 	e.drift = NewDetector(rec, modes, cfg.DriftBar, cfg.MinSupport, e.onDemote)
 	return e
@@ -111,8 +146,22 @@ func (e *Engine) RecordDivergence(route Route, reqHash string, cand *provider.Ca
 // ShouldSampleLive reports whether a live hit should be re-checked against
 // upstream — the permanent shadow sample that feeds drift detection. It is
 // probabilistic (LiveSampleRate) and only meaningful for approximate routes.
-func (e *Engine) ShouldSampleLive() bool {
-	return e.sampleRate > 0 && rand.Float64() < e.sampleRate
+// When a sampling governor is installed (M20), a probabilistically-chosen sample
+// is additionally gated by the per-route rate and the global USD/min ceiling
+// (estUSD is the estimated cost of the upstream re-call); a governor-declined
+// sample bumps SampleDenied. With no governor it is purely probabilistic — the
+// pre-M20 behavior.
+func (e *Engine) ShouldSampleLive(route Route, estUSD float64) bool {
+	if e.sampleRate <= 0 || rand.Float64() >= e.sampleRate {
+		return false
+	}
+	if e.gov != nil && !e.gov.allow(route, estUSD) {
+		if e.metrics != nil {
+			e.metrics.SampleDenied.Inc()
+		}
+		return false
+	}
+	return true
 }
 
 // ObserveLiveSample records a drift observation for a LIVE route: the served

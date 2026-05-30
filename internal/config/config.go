@@ -309,6 +309,13 @@ type Learning struct {
 	// configured TTL. Default false. Only takes effect once a route reaches
 	// min_support shadow samples (until then the controller returns the base TTL).
 	AdaptiveTTL bool `yaml:"adaptive_ttl"`
+	// SampleRoutePerMin caps the permanent live shadow sampling rate per route
+	// (samples/min); SampleUSDPerMin caps the global estimated USD/min spent on the
+	// billable sample re-calls. Both 0 = unlimited (today's behavior — sampling is
+	// gated only by live_sample_rate). The ceiling is soft (checked before each
+	// sample's actual spend is known). See shadow.samplingGovernor (M20).
+	SampleRoutePerMin int     `yaml:"sample_route_per_min"`
+	SampleUSDPerMin   float64 `yaml:"sample_usd_per_min"`
 }
 
 // Duration is a time.Duration that (un)marshals from human-friendly strings
@@ -348,7 +355,20 @@ type Auth struct {
 	// minted proxy key to a tenant, the real upstream provider credential to
 	// forward, and an optional per-minute request quota. The dashboard can mint or
 	// revoke keys at runtime on top of these.
-	Keys []KeyEntry `yaml:"keys,omitempty"`
+	Keys  []KeyEntry `yaml:"keys,omitempty"`
+	Quota Quota      `yaml:"quota,omitempty"`
+}
+
+// Quota configures the per-tenant request limiter (M20). The default is a
+// per-instance token bucket with a reaper that evicts idle tenants. Distributed
+// turns on a Redis-backed limiter (requires storage.redis.distributed) that
+// fails OPEN to the in-process limiter on a Redis error. PassthroughPerMin, when
+// >0, applies a quota in passthrough mode too (0 = unlimited, today's default).
+type Quota struct {
+	Window            Duration `yaml:"window,omitempty"`              // bucket window (default 1m)
+	IdleTTL           Duration `yaml:"idle_ttl,omitempty"`            // evict a tenant bucket idle this long (default 10m)
+	Distributed       bool     `yaml:"distributed,omitempty"`         // Redis-backed (needs storage.redis.distributed); fail-open
+	PassthroughPerMin int      `yaml:"passthrough_per_min,omitempty"` // per-tenant req/min in passthrough mode (0 = unlimited)
 }
 
 // KeyEntry is a seeded proxy-key record (see Auth.Keys).
@@ -420,7 +440,7 @@ func Default() Config {
 			TTLMin:          Duration(time.Minute),
 			TTLMax:          Duration(time.Hour),
 		},
-		Auth:      Auth{Mode: "passthrough"},
+		Auth:      Auth{Mode: "passthrough", Quota: Quota{Window: Duration(time.Minute), IdleTTL: Duration(10 * time.Minute)}},
 		Tenancy:   Tenancy{NamespaceCache: true},
 		Dashboard: Dashboard{Enabled: true, Path: "/_ac", Auth: true},
 		Validity: Validity{

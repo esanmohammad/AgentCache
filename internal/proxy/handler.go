@@ -48,10 +48,12 @@ type Handler struct {
 	failure *shadow.FailureCache   // Pattern 6 negative cache; nil = off (default)
 	breaker *shadow.CircuitBreaker // Pattern 6 circuit breaker; nil = off
 	auth    auth.Authenticator     // identity/tenant resolution; defaults to passthrough
-	quota   *auth.QuotaLimiter     // per-tenant request budget; nil = unlimited
-	stats   *dashboard.Stats       // dashboard aggregator; nil = no dashboard stats
-	cost    *cost.Engine           // cost engine for $-saved; nil = no $ estimate
-	client  *http.Client
+	quota   auth.Limiter           // per-tenant request budget; nil = unlimited (M20: any Limiter)
+	// quotaMode labels QuotaDenied (passthrough|proxy_keys); set by SetAuth.
+	quotaMode string
+	stats     *dashboard.Stats // dashboard aggregator; nil = no dashboard stats
+	cost      *cost.Engine     // cost engine for $-saved; nil = no $ estimate
+	client    *http.Client
 	// maxBody caps the request body via http.MaxBytesReader (0 = no cap).
 	maxBody int64
 	// streamWrite, when > 0, sets a per-chunk write deadline on SSE replays/forwards
@@ -136,14 +138,23 @@ func (h *Handler) account(tenant, path, prov, decision string, resp *provider.Ca
 }
 
 // SetAuth installs a non-default Authenticator and an optional per-tenant quota
-// limiter (M9, PLAN.md §12). When unset the handler uses passthrough auth (tenant
-// derived from the client's provider key, forwarded verbatim) with no quota,
-// preserving the single-tenant default. A nil limiter disables quota enforcement.
-func (h *Handler) SetAuth(a auth.Authenticator, q *auth.QuotaLimiter) {
+// limiter (M9/M20, PLAN.md §12). When unset the handler uses passthrough auth
+// (tenant derived from the client's provider key, forwarded verbatim) with no
+// quota, preserving the single-tenant default. A nil limiter disables quota
+// enforcement. The limiter is an auth.Limiter interface (R8 — the one sanctioned
+// widening), so the in-process token bucket or the Redis-backed limiter drops in
+// without changing call sites.
+func (h *Handler) SetAuth(a auth.Authenticator, lim auth.Limiter) {
 	if a != nil {
 		h.auth = a
 	}
-	h.quota = q
+	h.quota = lim
+	// Label quota denials by auth mode (low cardinality) for the QuotaDenied metric.
+	if _, ok := a.(*auth.ProxyKeyAuth); ok {
+		h.quotaMode = "proxy_keys"
+	} else {
+		h.quotaMode = "passthrough"
+	}
 }
 
 // EnableFailureCache turns on Pattern 6 (failure caching + circuit breaker). It
@@ -398,6 +409,7 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		// 0 = unlimited). Enforced before any upstream work so a throttled tenant
 		// costs nothing.
 		if h.quota != nil && !h.quota.Allow(tenant, id.QuotaPerMin) {
+			h.metrics.QuotaDenied.WithLabelValues(h.quotaMode).Inc()
 			http.Error(w, "quota exceeded", http.StatusTooManyRequests)
 			h.observe(start, "quota", provLabel, "quota_exceeded")
 			h.account(tenant, "quota", provLabel, "quota_exceeded", nil)
@@ -529,10 +541,16 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 					// Permanent shadow sample: re-check a fraction of live hits on
 					// approximate routes against upstream to detect drift (PLAN.md
 					// §10). Exact lanes (not cache.Scored) are correct by
-					// construction and are never sampled.
-					if h.shadow != nil && isScored(p) && h.shadow.ShouldSampleLive() {
-						hash, _ := keying.RawHash(req)
-						go h.driftSample(route, hash, resp, ad, ur)
+					// construction and are never sampled. The sample is a billable
+					// upstream re-call, so it is additionally gated by the M20 cost
+					// ceiling: estUSD prices this route's re-call against the per-route
+					// rate + global USD/min budget.
+					if h.shadow != nil && isScored(p) {
+						estUSD := h.shadow.SampleCostUSD(resp.Model, resp.Usage)
+						if h.shadow.ShouldSampleLive(route, estUSD) {
+							hash, _ := keying.RawHash(req)
+							go h.driftSample(route, hash, resp, ad, ur)
+						}
 					}
 					return
 				}
@@ -711,6 +729,10 @@ func (h *Handler) driftSample(route shadow.Route, hash string, served *provider.
 	if err != nil {
 		return // upstream error / passthrough: no usable comparison
 	}
+	// Record the actual cost of this billable sample against the M20 ceiling (and
+	// the SampleSpendUSD meter). Done before the comparison so spend is accounted
+	// even if the observation below is a no-op.
+	h.shadow.RecordSampleSpend(h.shadow.SampleCostUSD(real.Model, real.Usage))
 	// Similarity is not used by drift detection (it watches match-rate); a live
 	// hit already cleared the serve threshold, so record it as fully confident.
 	// M22.10: `served` came from the cache (scrubbed under redaction), so compare it

@@ -67,6 +67,28 @@ func (PassthroughAuth) Authenticate(r *http.Request) (Identity, error) {
 	return Identity{Tenant: TenantFromKey(cred), UpstreamKey: cred}, nil
 }
 
+// PassthroughAuthWithQuota is passthrough auth that ALSO imposes a per-tenant
+// request budget (M20). It is the only difference from PassthroughAuth: the
+// resolved Identity carries PerMin as its QuotaPerMin, so the handler's limiter
+// throttles each tenant (a tenant in passthrough is the hash of its provider
+// key). PerMin<=0 is unlimited — making the zero value behave exactly like
+// PassthroughAuth.
+type PassthroughAuthWithQuota struct {
+	PerMin int
+}
+
+var _ Authenticator = PassthroughAuthWithQuota{}
+
+// Authenticate derives the tenant from the credential and attaches the per-minute
+// request budget.
+func (p PassthroughAuthWithQuota) Authenticate(r *http.Request) (Identity, error) {
+	cred := CredentialFromRequest(r)
+	if cred == "" {
+		return Identity{}, ErrNoCredentials
+	}
+	return Identity{Tenant: TenantFromKey(cred), UpstreamKey: cred, QuotaPerMin: p.PerMin}, nil
+}
+
 // KeyStore persists proxyKey -> Record in a store.KV (bbolt locally, Redis in a
 // cluster), so minted keys survive restarts and, in distributed mode, are shared
 // across instances. The raw proxy key is never used as the storage key — only

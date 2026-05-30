@@ -197,10 +197,16 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		log.Info("encryption-at-rest enabled (AES-256-GCM, durable tier)")
 	}
 
+	// quotaClose stops the in-process quota limiter's reaper goroutine (M20). It is
+	// assigned when the limiter is built (below) and is a no-op until then, so the
+	// shutdown closure — defined here, before the limiter — can call it safely.
+	quotaClose := func() {}
+
 	// shutdown releases resources in reverse construction order: stop pub/sub
 	// first (cancel ctx), then close the bus, Redis, bbolt, and finally L1.
 	shutdown := func() {
 		cancelDist()
+		quotaClose()
 		// Flush any buffered trace spans before releasing backends (no-op in the
 		// default build). Bounded so a stuck exporter can't hang shutdown.
 		tctx, tcancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -364,6 +370,9 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		Window:          cfg.Learning.Window,
 		TTLMin:          cfg.Learning.TTLMin.D(),
 		TTLMax:          cfg.Learning.TTLMax.D(),
+		// M20 sampling cost ceiling (default 0/0 = unlimited).
+		SampleRoutePerMin: cfg.Learning.SampleRoutePerMin,
+		SampleUSDPerMin:   cfg.Learning.SampleUSDPerMin,
 	}, modesReg, metrics, log)
 	// Drift auto-demotions are recorded as attributed audit events (M19).
 	eng.SetAudit(audit)
@@ -425,8 +434,31 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// proxy_keys mode the proxy resolves a minted key to a tenant + the real
 	// upstream credential (substituted before forwarding) and enforces a per-tenant
 	// request quota.
+	// Per-tenant quota limiter (M20). Built once and shared. The in-process token
+	// bucket (with a reaper bounding the tenant map) is the standalone limiter and
+	// the fail-open fallback for the distributed (Redis) variant. It is only built
+	// when quota is actually used — proxy_keys mode (per-key budgets) or passthrough
+	// with a configured per-minute cap — so the default single-tenant build starts
+	// no reaper goroutine. Closed on shutdown.
+	qcfg := cfg.Auth.Quota
+	needQuota := cfg.Auth.Mode == "proxy_keys" || qcfg.PassthroughPerMin > 0
+	var lim auth.Limiter
+	if needQuota {
+		inProc := auth.NewQuotaLimiterWithReaper(qcfg.Window.D(), qcfg.IdleTTL.D(), qcfg.IdleTTL.D())
+		quotaClose = inProc.Close
+		lim = inProc
+		if qcfg.Distributed && rkv != nil {
+			// Cluster-global counter, fail-open to the in-process bucket on Redis error.
+			lim = auth.NewRedisLimiter(rkv.Client(), qcfg.Window.D(), inProc)
+			log.Info("distributed quota enabled (Redis, fail-open)")
+		} else if qcfg.Distributed {
+			log.Warn("auth.quota.distributed set but storage.redis.distributed is off; using in-process quota")
+		}
+	}
+
 	var keyAdmin dashboard.KeyAdmin // non-nil only in proxy_keys mode (enables /api/keys)
-	if cfg.Auth.Mode == "proxy_keys" {
+	switch {
+	case cfg.Auth.Mode == "proxy_keys":
 		ks := auth.NewKeyStore(kv)
 		for _, k := range cfg.Auth.Keys {
 			if perr := ks.Put(ctx, k.Key, auth.Record{Tenant: k.Tenant, UpstreamKey: k.UpstreamKey, QuotaPerMin: k.QuotaPerMin}); perr != nil {
@@ -441,9 +473,14 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 				Detail: fmt.Sprintf("quota_per_min=%d", k.QuotaPerMin),
 			})
 		}
-		h.SetAuth(auth.NewProxyKeyAuth(ks), auth.NewQuotaLimiter(time.Minute))
+		h.SetAuth(auth.NewProxyKeyAuth(ks), lim)
 		keyAdmin = ks
 		log.Info("proxy-key auth enabled", "seeded_keys", len(cfg.Auth.Keys))
+	case qcfg.PassthroughPerMin > 0:
+		// Passthrough with a per-tenant request budget (M20). The tenant is the hash
+		// of the client's own provider key.
+		h.SetAuth(auth.PassthroughAuthWithQuota{PerMin: qcfg.PassthroughPerMin}, lim)
+		log.Info("passthrough quota enabled", "per_min", qcfg.PassthroughPerMin)
 	}
 
 	// Pattern 6 (off by default): per-route opt-in failure caching + circuit
@@ -458,6 +495,9 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// Cost engine (PLAN.md §15): seeded with the §0a price table, optionally
 	// overlaid from a LiteLLM model_prices JSON. Powers tokens/usd-saved on hits.
 	costEngine := cost.NewEngine()
+	// Price live shadow samples against the M20 USD/min ceiling (no-op unless a
+	// sample budget is configured; *cost.Engine satisfies shadow.CostEstimator).
+	eng.SetSamplingCost(costEngine)
 	if cfg.Cost.PricesPath != "" {
 		if cerr := costEngine.LoadFile(cfg.Cost.PricesPath); cerr != nil {
 			log.Warn("load model prices (using seed table)", "path", cfg.Cost.PricesPath, "err", cerr)
