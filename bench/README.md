@@ -12,10 +12,43 @@ go test ./internal/bench/ -race              # the harness's own tests
 ```
 
 Flags: `-seed` (reproducibility) · `-scale` (workload size ×) · `-threshold`
-(semantic serve gate) · `-fp-budget` (PASS/FAIL line) · `-latency-ms` (simulated
-upstream latency) · `-out` (report path).
+(semantic serve gate) · `-reworded-threshold` (gate for the credibility workload)
+· `-fp-budget` (PASS/FAIL line) · `-latency-ms` (simulated upstream latency) ·
+`-require-semantic` (fail unless built `-tags onnx`) · `-external-url` /
+`-external-name` (benchmark a third-party cache as a baseline) · `-out`.
 
 A sample run is checked in at [REPORT.md](./REPORT.md).
+
+## Credibility (what the numbers do and do NOT prove) — M21
+
+This harness is honest about its own limits; every report ends with a **"What
+this benchmark does NOT prove"** section. The key caveats:
+
+- **The headline hit-rate is a repeat-ratio *ceiling*, not a field estimate.** A
+  workload of R repeats per key can hit at most `1 − 1/R` (8 repeats ⇒ 87.5%).
+  That is arithmetic, not a measurement of real-deployment hit-rate.
+- **The default (bag) embedder does NOT do semantic recall.** The *surface*
+  workload's "paraphrases" are token-shuffles that embed at cosine ~1.0 on the
+  bag baseline — exact duplicates in disguise. The separate **`reworded`**
+  workload (`internal/bench/testdata/reworded.json`) uses **disjoint-vocabulary**
+  paraphrases the bag is *required to miss* (a **DIAGNOSTIC**: the run asserts
+  paraphrase recall < 10%). Real recall is **MEASURED** only with a genuine
+  embedder — build `-tags onnx` (or wire a remote embedder) and run with
+  `-require-semantic`. The corpus also carries **shared-vocabulary hard
+  negatives** (same words, different question) that a lexical matcher false-hits
+  (a provable FP) but a real embedder should not.
+- **Exact FP holds only against the fake upstream.** For real APIs, FP is a
+  judgment with a reported **Wilson 95% confidence interval** (a small sample like
+  0/12 is not "0%" but ≈ [0%, 25%]), optionally cross-checked by a second
+  model family and/or a human-`-gold` label set (zero judge calls).
+- **Latency ratios are memory-hit vs network-round-trip**, dominated by the
+  simulated upstream latency — a plumbing demonstration, not an SLA.
+
+An **external baseline** (LiteLLM, a GPTCache wrapper, Helicone) plugs in behind
+the `Runner` seam: point its upstream at the bench's fake-upstream URL and pass
+`-external-url`; the runner reads an explicit cache-hit header (`x-litellm-cache-hit`
+/ `x-gptcache-hit` / `x-cache`). The default run is network-free and prints "not
+run" for the baseline.
 
 ## Live mode (real provider APIs)
 
@@ -33,9 +66,14 @@ go run ./cmd/livebench -provider anthropic,gemini,opencode -out bench/LIVE_REPOR
 ```
 
 Flags add `-provider` (comma-separated), `-judge` / `-max-judge` (LLM-judged FP,
-bounded), `-bases` / `-repeats` / `-variants` (workload size), `-opencode-url`.
-**These make real, billable API calls** — keep the workload small. A sample live
-run is checked in at [LIVE_REPORT.md](./LIVE_REPORT.md).
+bounded; default 60), `-judge2` (a cross-family Gemini judge — reports how often
+two model families agree on the FP verdict), `-workload surface|reworded`
+(`reworded` = disjoint-vocab paraphrases, MEASURED only under `-tags onnx`),
+`-gold <file.jsonl>` (report a **human-labeled** FP rate with a Wilson CI and
+**zero** judge calls — the credible, non-tautological number), `-bases` /
+`-repeats` / `-variants` (workload size), `-opencode-url`. **These make real,
+billable API calls** — keep the workload small. Live FP is reported with a Wilson
+95% CI. A sample live run is checked in at [LIVE_REPORT.md](./LIVE_REPORT.md).
 
 ## What it measures
 

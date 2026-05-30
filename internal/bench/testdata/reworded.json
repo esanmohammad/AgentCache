@@ -1,0 +1,77 @@
+{
+  "_provenance": "Hand-authored 2026-05-30 for AgentCache M21 (benchmark credibility). Each cluster's paraphrases are DISJOINT-VOCABULARY rewordings of the canonical (they share almost no content words), so a lexical bag-of-words embedder scores them far below any sane serve threshold and MISSES them — proving the workload measures genuine semantic recall, not token overlap. Each hard_negative SHARES vocabulary with its cluster's canonical but asks a DIFFERENT question with a DIFFERENT answer, so a lexical matcher that keys on token overlap will false-hit it (a provable FP) while a real semantic embedder will not. Not derived from any external dataset; safe to embed and redistribute.",
+  "clusters": [
+    {
+      "answer": "Paris",
+      "canonical": "What is the capital city of France?",
+      "paraphrases": [
+        "Which urban center serves as the seat of government for the French Republic?",
+        "Name the metropolis where France's national administration is headquartered.",
+        "Identify the principal locality from which the French state is governed."
+      ],
+      "hard_negatives": [
+        { "query": "What is the capital city of Germany?", "answer": "Berlin" }
+      ]
+    },
+    {
+      "answer": "Use a recursive merge sort that splits the list in half and combines sorted halves.",
+      "canonical": "How do I sort a linked list efficiently?",
+      "paraphrases": [
+        "What is an effective technique for arranging the nodes of a chained sequence into order?",
+        "Recommend a performant approach to ordering elements held in a pointer-based collection.",
+        "Suggest a fast strategy to reorder a singly-connected series of records ascending."
+      ],
+      "hard_negatives": [
+        { "query": "How do I sort a linked list alphabetically by name?", "answer": "Provide a comparator on the name field and pass it to your stable sort." }
+      ]
+    },
+    {
+      "answer": "Photosynthesis converts light energy into chemical energy stored as glucose.",
+      "canonical": "What does photosynthesis do for a plant?",
+      "paraphrases": [
+        "Explain the benefit that capturing sunlight provides to green vegetation.",
+        "Describe how foliage transforms solar radiation into usable nourishment.",
+        "What purpose does the light-driven sugar-making process serve in flora?"
+      ],
+      "hard_negatives": [
+        { "query": "What does respiration do for a plant?", "answer": "Respiration releases energy from glucose, consuming oxygen and producing carbon dioxide." }
+      ]
+    },
+    {
+      "answer": "Restart the service and check the logs for the failing dependency.",
+      "canonical": "How do I fix a crashing background worker?",
+      "paraphrases": [
+        "What steps recover a daemon that keeps terminating unexpectedly?",
+        "My asynchronous job process dies repeatedly — how can I get it running again?",
+        "Outline a remedy for an off-thread task that aborts on every launch."
+      ],
+      "hard_negatives": [
+        { "query": "How do I fix a slow background worker?", "answer": "Profile the hot path, batch I/O, and increase the concurrency of the pool." }
+      ]
+    },
+    {
+      "answer": "Set a unique index on the email column and handle the conflict on insert.",
+      "canonical": "How do I prevent duplicate user emails in the database?",
+      "paraphrases": [
+        "What technique stops the same contact address being stored twice for accounts?",
+        "Ensure no two member records ever hold an identical electronic-mail entry — how?",
+        "Describe a way to guarantee uniqueness of the mailbox field across registrations."
+      ],
+      "hard_negatives": [
+        { "query": "How do I prevent duplicate user phone numbers in the database?", "answer": "Set a unique index on the phone column and normalize numbers before insert." }
+      ]
+    },
+    {
+      "answer": "Yes — wrap the calls in a transaction so they commit or roll back together.",
+      "canonical": "Can I make two database writes atomic?",
+      "paraphrases": [
+        "Is it possible to ensure a pair of storage updates either both succeed or both undo?",
+        "How can I guarantee that two persistence operations behave as a single all-or-nothing unit?",
+        "I want a couple of record modifications to apply indivisibly — achievable?"
+      ],
+      "hard_negatives": [
+        { "query": "Can I make two database reads consistent?", "answer": "Use a repeatable-read or snapshot isolation level so both reads see the same data." }
+      ]
+    }
+  ]
+}

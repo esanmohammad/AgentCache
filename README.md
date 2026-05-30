@@ -217,11 +217,22 @@ workload across **Claude, Gemini, and OpenCode** (an OpenAI-compatible gateway):
 | Gemini 2.5 Flash | 60%¹ | 80% | 0% (0/12) | 0.33ms vs 4.5s |
 | OpenCode (kimi-k2.6) | 80% | 80% | 0% (0/12) | 0.29ms vs 5.5s |
 
-A cache hit is **~4,000–20,000× faster** than the live call and spends **zero**
-tokens. The synthetic harness ([bench/REPORT.md](./bench/REPORT.md)) measures FP
-exactly (no LLM judge) and shows the same ~87% reduction with the threshold dial
-holding FP under budget. ¹Gemini's lower hit rate is free-tier rate-limit errors,
-not cache misses. Run it yourself: `go run ./cmd/livebench -provider anthropic,gemini,opencode`.
+A served cache hit returns from memory instead of a network round-trip — the
+**memory-hit vs network** latency gap shown above (dominated by provider latency,
+a plumbing demonstration, not an SLA) — and spends **zero** tokens. The synthetic
+harness ([bench/REPORT.md](./bench/REPORT.md)) measures FP exactly (no LLM judge).
+¹Gemini's lower hit rate is free-tier rate-limit errors, not cache misses. Run it
+yourself: `go run ./cmd/livebench -provider anthropic,gemini,opencode`.
+
+> **Read these numbers honestly.** The **~87%** token reduction is the
+> repeat-ratio *ceiling* of a repeat-heavy workload (`1 − 1/repeats`), not a field
+> hit-rate. The live **0% FP is N=12** — a Wilson 95% interval puts the true rate
+> at roughly **[0%, 25%]**, not zero; use `-max-judge 60`, the cross-family
+> `-judge2`, or a human `-gold` set for a tighter, non-tautological figure. The
+> surface-variant "paraphrases" embed at cosine ~1.0 on the default bag-of-words
+> embedder (token-shuffles, not genuine rewordings); real paraphrase recall is the
+> `reworded` workload, MEASURED only with a real embedder (`-tags onnx`). See
+> [bench/README.md](./bench/README.md) §Credibility.
 
 <div align="center">
 

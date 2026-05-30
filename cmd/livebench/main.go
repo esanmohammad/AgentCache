@@ -28,10 +28,27 @@ func main() {
 	variants := flag.Int("variants", 2, "surface variants per base prompt")
 	debug := flag.Bool("debug", false, "print per-request decisions to stderr")
 	judge := flag.Bool("judge", true, "LLM-judge a sample of hits for false positives (needs ANTHROPIC_API_KEY)")
-	maxJudge := flag.Int("max-judge", 12, "max judge calls (bounds cost)")
+	maxJudge := flag.Int("max-judge", 60, "max judge calls (bounds cost; billable)")
 	judgeModel := flag.String("judge-model", "claude-haiku-4-5", "model used by the LLM judge")
+	judge2 := flag.Bool("judge2", false, "also run a cross-family (Gemini) judge and report agreement (needs GEMINI_API_KEY)")
+	judge2Model := flag.String("judge2-model", "gemini-2.5-flash", "model used by the cross-family judge")
+	workload := flag.String("workload", "surface", "surface (token-shuffle variants) | reworded (disjoint-vocab paraphrases; MEASURED only under -tags onnx)")
+	gold := flag.String("gold", "", "human-labeled gold JSONL; print the credible FP rate (Wilson CI) with zero judge calls, then exit")
 	out := flag.String("out", "", "optional path to write the Markdown report")
 	flag.Parse()
+
+	// Gold path (M21): a human-labeled FP number with a Wilson CI and NO LLM judge
+	// calls — the credible, non-tautological figure. Independent of a live run.
+	if *gold != "" {
+		labels, gerr := bench.LoadGold(*gold)
+		if gerr != nil {
+			die("load gold: " + gerr.Error())
+		}
+		s := bench.ScoreGold(labels)
+		fmt.Printf("human-gold FP: %d/%d = %.1f%%  (Wilson 95%% CI [%.1f%%, %.1f%%]) — zero judge calls\n",
+			s.FalsePos, s.N, s.FPRate*100, s.FPLo*100, s.FPHi*100)
+		return
+	}
 
 	env, err := bench.LoadEnv(*envPath)
 	if err != nil {
@@ -74,8 +91,23 @@ func main() {
 			fmt.Fprintln(os.Stderr, "judge disabled: no valid ANTHROPIC_API_KEY for the judge")
 		}
 	}
+	if *judge2 {
+		gk := env["GEMINI_API_KEY"]
+		if looksValid(gk, "AIza") {
+			opts.Judge2 = bench.NewGeminiJudge(gk, *judge2Model) // cross-family agreement
+		} else {
+			fmt.Fprintln(os.Stderr, "cross-family judge disabled: no valid GEMINI_API_KEY")
+		}
+	}
 
-	samples := bench.LiveWorkload(*bases, *repeats, *variants)
+	var samples []bench.LiveSample
+	switch strings.ToLower(*workload) {
+	case "reworded":
+		samples = bench.LiveRewordedWorkload()
+		fmt.Fprintln(os.Stderr, "workload=reworded (disjoint-vocab paraphrases; MEASURED only under -tags onnx)")
+	default:
+		samples = bench.LiveWorkload(*bases, *repeats, *variants)
+	}
 	var results []bench.LiveResult
 	for _, target := range targets {
 		fmt.Fprintf(os.Stderr, "live run: provider=%s model=%s requests=%d judge=%v (real API calls)\n",

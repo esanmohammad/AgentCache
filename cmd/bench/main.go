@@ -22,9 +22,13 @@ func main() {
 	seed := flag.Uint64("seed", 42, "RNG seed (reproducibility)")
 	scale := flag.Int("scale", 1, "workload size multiplier")
 	threshold := flag.Float64("threshold", 0.95, "semantic serve threshold")
+	rewordedThreshold := flag.Float64("reworded-threshold", 0.55, "serve threshold for the reworded credibility workload (tuned for a real embedder)")
 	fpBudget := flag.Float64("fp-budget", 0.01, "false-positive budget for PASS/FAIL")
 	latencyMS := flag.Int("latency-ms", 15, "simulated per-call upstream latency")
 	out := flag.String("out", "", "optional path to write the Markdown report")
+	requireSemantic := flag.Bool("require-semantic", false, "fail unless built with a real semantic embedder (-tags onnx)")
+	externalURL := flag.String("external-url", "", "OpenAI-compatible external cache proxy URL to benchmark as a baseline (default: not run)")
+	externalName := flag.String("external-name", "litellm", "label for the external baseline row")
 	flag.Parse()
 
 	latency := time.Duration(*latencyMS) * time.Millisecond
@@ -40,9 +44,43 @@ func main() {
 		bench.GenSemantic(*seed^1, 25*s, 8),
 		bench.GenMixed(*seed ^ 2),
 	}
-	reports := make([]bench.WorkloadReport, 0, len(workloads))
+	// The surface workloads optionally compare against an external baseline (opt-in;
+	// default network-free). Only the semantic-lane workloads benefit from an
+	// external semantic cache, but running it across all keeps the table uniform.
+	var ext bench.Runner
+	if *externalURL != "" {
+		ext = bench.NewExternal(*externalName, *externalURL)
+	}
+	reports := make([]bench.WorkloadReport, 0, len(workloads)+1)
 	for _, w := range workloads {
-		reports = append(reports, bench.RunWorkload(w, *threshold, latency))
+		reports = append(reports, bench.RunWorkloadWithExternal(w, *threshold, latency, ext))
+	}
+
+	// Reworded credibility workload (M21): genuine disjoint-vocabulary paraphrases.
+	// On the bag baseline it is a DIAGNOSTIC — it MUST fail to recall (proving the
+	// bench measures meaning, not token overlap); under -tags onnx it is MEASURED.
+	rewordedRep, recall, semantic := bench.RunReworded(*seed^4, *rewordedThreshold, latency)
+	reports = append(reports, rewordedRep)
+
+	if *requireSemantic && !semantic {
+		fmt.Fprintln(os.Stderr, "FAIL: -require-semantic set but this binary uses the lexical bag baseline; rebuild with -tags onnx")
+		os.Exit(1)
+	}
+	if !semantic {
+		// DIAGNOSTIC guard: the bag embedder must NOT recall genuine rewordings. If it
+		// does, the workload is not actually hard (a paraphrase shares too much
+		// vocabulary) and the credibility claim is void.
+		const maxBagRecall = 0.10
+		fmt.Fprintf(os.Stderr, "reworded DIAGNOSTIC (bag): paraphrase recall=%.1f%% (%d/%d), hard-negative FP=%d\n",
+			recall.Recall*100, recall.ParaphraseHits, recall.Paraphrases, recall.HardNegFP)
+		if recall.Recall >= maxBagRecall {
+			fmt.Fprintf(os.Stderr, "FAIL: bag recall %.1f%% >= %.0f%% — the reworded paraphrases are not disjoint enough\n",
+				recall.Recall*100, maxBagRecall*100)
+			os.Exit(1)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "reworded MEASURED (semantic): paraphrase recall=%.1f%% (%d/%d), hard-negative FP=%d\n",
+			recall.Recall*100, recall.ParaphraseHits, recall.Paraphrases, recall.HardNegFP)
 	}
 
 	coalesce := bench.RunCoalesce(64, latency)
@@ -57,7 +95,9 @@ func main() {
 	md := bench.RenderReport(reports, coalesce, sweep, bench.Meta{
 		Seed: *seed, Threshold: *threshold, Latency: latency, FPBudget: *fpBudget,
 		StartupNS: startup, HeapBytes: ms.HeapAlloc, GoVersion: runtime.Version(),
-		GeneratedAt: fmt.Sprintf("seed=%d scale=%d", *seed, s),
+		GeneratedAt:      fmt.Sprintf("seed=%d scale=%d", *seed, s),
+		ExternalRan:      ext != nil,
+		EmbedderSemantic: semantic,
 	})
 
 	fmt.Print(md)

@@ -16,6 +16,12 @@ type Meta struct {
 	HeapBytes   uint64
 	GoVersion   string
 	GeneratedAt string // caller-stamped (no time source inside)
+	// ExternalRan is true when an external baseline (LiteLLM/GPTCache/…) was run
+	// (a third row appears). EmbedderSemantic is true when the proxy ran a real
+	// semantic embedder (-tags onnx) rather than the lexical bag baseline — it
+	// labels the reworded workload's rows DIAGNOSTIC vs MEASURED (R4).
+	ExternalRan      bool
+	EmbedderSemantic bool
 }
 
 // RenderReport renders the full benchmark as Markdown.
@@ -80,14 +86,45 @@ func RenderReport(reports []WorkloadReport, coalesce CoalesceResult, sweep []Swe
 	w("## Notes\n\n")
 	w("- The synthetic workloads model agent repetitiveness (exact tool re-calls,\n")
 	w("  paraphrased questions, mixed traces). Real datasets (ShareGPT, captured agent\n")
-	w("  traces) and external baselines (GPTCache, LiteLLM, Helicone) plug in behind the\n")
-	w("  `Workload` and `Runner` seams — those require their own services/network and\n")
-	w("  are out of scope for this self-contained run.\n")
+	w("  traces) plug in behind the `Workload` seam.\n")
 	w("- FP is measured exactly against the deterministic upstream (no LLM judge); for\n")
 	w("  real-API datasets the harness exposes a judge hook in its place.\n")
-	w("- The dependency-free bag-of-tokens embedder treats surface variants (reorder,\n")
-	w("  case, spacing) as paraphrases; the production ONNX MiniLM embedder generalizes\n")
-	w("  to genuinely reworded paraphrases, raising semantic hit-rate further.\n")
+	embLabel := "lexical bag-of-words baseline (DIAGNOSTIC)"
+	if m.EmbedderSemantic {
+		embLabel = "real semantic embedder (MEASURED)"
+	}
+	w("- Embedder for this run: **%s**.\n", embLabel)
+	if m.ExternalRan {
+		w("- An external baseline row is included (its upstream is outside the bench, so\n")
+		w("  only its hit-rate and exact FP-rate are scored — token/$ columns are blank).\n")
+	} else {
+		w("- External baseline: **not run** (pass `-external-url` to include one; the\n")
+		w("  default run is network-free).\n")
+	}
+
+	// Always-on honesty section (M21): state plainly what the headline does NOT prove,
+	// so a repeat-heavy hit-rate is never read as a paraphrase-recall capability claim.
+	w("\n## What this benchmark does NOT prove\n\n")
+	w("- **The headline hit-rate is a repeat-ratio ceiling, not a field estimate.** A\n")
+	w("  workload of N requests with R repeats each can hit at most `1 − 1/R`; e.g. 8\n")
+	w("  requests per key caps hit-rate at 87.5%%. That is an arithmetic property of the\n")
+	w("  workload's repetitiveness, not a measurement of how often a real deployment hits.\n")
+	w("- **The bag baseline does NOT do semantic recall.** The surface workload's\n")
+	w("  \"paraphrases\" are token-shuffles that embed at cosine ~1.0 on the bag embedder —\n")
+	w("  exact duplicates in disguise. Genuine rewording (disjoint vocabulary) is the\n")
+	w("  separate `reworded` workload, which the bag build is REQUIRED to miss (a\n")
+	w("  DIAGNOSTIC). Real paraphrase recall is MEASURED only under `-tags onnx` / a\n")
+	w("  configured remote embedder.\n")
+	w("- **FP is exact only against the fake upstream.** The provable-FP guarantee holds\n")
+	w("  because the deterministic upstream is the ground truth. For real APIs, FP is an\n")
+	w("  LLM/human judgment (see the live bench's cross-family judge + `-gold` path) with\n")
+	w("  a reported confidence interval — not an exact count.\n")
+	w("- **Latency ratios are memory-hit vs network-round-trip**, dominated by the\n")
+	w("  simulated upstream latency — they are a plumbing demonstration, not a SLA.\n")
+	if !m.ExternalRan {
+		w("- **No external baseline was run**, so AgentCache's numbers are not yet compared\n")
+		w("  against LiteLLM/GPTCache here.\n")
+	}
 	return b.String()
 }
 

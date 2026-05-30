@@ -25,7 +25,19 @@ import (
 type Sample struct {
 	Body   []byte // provider-native (openai-chat) request bytes
 	Intent int
+	// Kind labels the sample's role in a credibility workload (M21): "canonical",
+	// "paraphrase", or "hard_negative". Empty for the synthetic workloads. It lets
+	// the scorer separate genuine-rewording RECALL (hits on paraphrases) from
+	// lexical FALSE POSITIVES (hits on shared-vocabulary hard negatives).
+	Kind string
 }
+
+// Sample kinds for the reworded credibility workload (M21).
+const (
+	KindCanonical    = "canonical"
+	KindParaphrase   = "paraphrase"
+	KindHardNegative = "hard_negative"
+)
 
 // Workload is a named sequence of requests plus the per-intent answers the fake
 // upstream returns (the FP ground truth).

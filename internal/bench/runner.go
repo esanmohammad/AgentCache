@@ -19,7 +19,6 @@ import (
 	"agentcache/internal/classifier"
 	"agentcache/internal/cost"
 	"agentcache/internal/dashboard"
-	"agentcache/internal/embed"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/proxy"
@@ -104,10 +103,13 @@ type AgentCacheRunner struct {
 	client    *http.Client
 	stats     *dashboard.Stats
 	buildTime time.Duration
+	semantic  bool // true when the embedder is a real semantic model (onnx); labels DIAGNOSTIC vs MEASURED
 }
 
 // NewAgentCache builds a cold proxy over up with the given semantic serve
-// threshold (tool + semantic lanes live).
+// threshold (tool + semantic lanes live). The semantic embedder is the
+// build-tagged defaultBenchEmbedder: the lexical bag baseline by default (so a
+// reworded run is a DIAGNOSTIC) or the real ONNX model under -tags onnx (MEASURED).
 func NewAgentCache(up *Upstream, threshold float64) *AgentCacheRunner {
 	start := time.Now()
 	reg := provider.NewRegistry()
@@ -115,8 +117,9 @@ func NewAgentCache(up *Upstream, threshold float64) *AgentCacheRunner {
 
 	kv := newBenchKV()
 	const dim = 256
-	emb := embed.NewBag(dim)
-	newIndex := func() store.VectorIndex { return store.NewBrute(dim) }
+	emb, isSemantic := defaultBenchEmbedder(dim)
+	idxDim := emb.Dim() // the real embedder reports its own dim (e.g. 384), not the bag's 256
+	newIndex := func() store.VectorIndex { return store.NewBrute(idxDim) }
 	semPath := semantic.NewHybrid(emb, newIndex, kv, threshold, time.Hour, semantic.DefaultReranker(), 0)
 	paths := map[cache.Name]cache.Path{
 		cache.PathTool:     tool.New(kv, time.Hour),
@@ -133,7 +136,7 @@ func NewAgentCache(up *Upstream, threshold float64) *AgentCacheRunner {
 	router := chi.NewRouter()
 	h.Mount(router)
 	srv := httptest.NewServer(router)
-	return &AgentCacheRunner{srv: srv, client: &http.Client{Timeout: time.Minute}, stats: stats, buildTime: time.Since(start)}
+	return &AgentCacheRunner{srv: srv, client: &http.Client{Timeout: time.Minute}, stats: stats, buildTime: time.Since(start), semantic: isSemantic}
 }
 
 func (r *AgentCacheRunner) Name() string              { return "agentcache" }
@@ -141,15 +144,34 @@ func (r *AgentCacheRunner) Close()                    { r.srv.Close() }
 func (r *AgentCacheRunner) Stats() dashboard.Snapshot { return r.stats.Snapshot() }
 func (r *AgentCacheRunner) BuildTime() time.Duration  { return r.buildTime }
 
+// SemanticEmbedder reports whether the runner uses a real semantic embedder
+// (onnx) versus the lexical bag baseline. It labels reworded-workload report rows
+// DIAGNOSTIC (bag) vs MEASURED (semantic) per R4.
+func (r *AgentCacheRunner) SemanticEmbedder() bool { return r.semantic }
+
 func (r *AgentCacheRunner) do(body []byte) (*http.Response, []byte) {
+	return r.doAs("sk-bench", body) // single tenant for the run
+}
+
+// doAs sends a request authenticated as a specific credential, so a test can
+// drive two distinct tenants through one runner (the tenant is derived from the
+// credential by passthrough auth). Used by the reworded tenant-isolation test.
+func (r *AgentCacheRunner) doAs(cred string, body []byte) (*http.Response, []byte) {
 	req, _ := http.NewRequest(http.MethodPost, r.srv.URL+benchPath, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer sk-bench") // single tenant for the run
+	req.Header.Set("Authorization", "Bearer "+cred)
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return nil, nil
 	}
 	return resp, readAndClose(resp)
+}
+
+// HitAs sends body as tenant cred and reports whether it was served from cache.
+// Exported for the reworded tenant-isolation test.
+func (r *AgentCacheRunner) HitAs(cred string, body []byte) bool {
+	resp, _ := r.doAs(cred, body)
+	return resp != nil && resp.Header.Get("X-AgentCache") == "hit"
 }
 
 func (r *AgentCacheRunner) Run(samples []Sample) []Outcome {

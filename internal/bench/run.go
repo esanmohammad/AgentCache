@@ -83,6 +83,83 @@ func RunWorkload(w Workload, threshold float64, latency time.Duration) WorkloadR
 	return WorkloadReport{Workload: w.Name, Results: []Result{noRes, acRes}}
 }
 
+// RunReworded runs the M21 credibility workload (disjoint-vocabulary paraphrases
+// + shared-vocabulary hard negatives) and returns its report row, the recall
+// breakdown (paraphrase recall + hard-negative FP), and whether the embedder is a
+// real semantic model (MEASURED) or the lexical bag baseline (DIAGNOSTIC). The
+// threshold is tuned to a real embedder's paraphrase-cosine range; on the bag
+// baseline the disjoint paraphrases fall far below it (only stopwords overlap), so
+// recall is ~0 — the DIAGNOSTIC the caller asserts.
+func RunReworded(seed uint64, threshold float64, latency time.Duration) (WorkloadReport, RewordedRecall, bool) {
+	w := GenReworded(seed)
+
+	noUp := NewUpstream(w, latency)
+	noRun := NewNoCache(noUp)
+	noOut := noRun.Run(w.Samples)
+	refTokens := noUp.Tokens()
+	noRes := score("no-cache", w, noUp, noOut, refTokens)
+	noRun.Close()
+	noUp.Close()
+
+	acUp := NewUpstream(w, latency)
+	acRun := NewAgentCache(acUp, threshold)
+	acOut := acRun.Run(w.Samples)
+	acRes := score("agentcache", w, acUp, acOut, refTokens)
+	snap := acRun.Stats()
+	acRes.TokensSaved = int(snap.TokensSaved)
+	acRes.USDSaved = snap.USDSaved
+	recall := ScoreReworded(w, acOut)
+	sem := acRun.SemanticEmbedder()
+	acRun.Close()
+	acUp.Close()
+
+	return WorkloadReport{Workload: w.Name, Results: []Result{noRes, acRes}}, recall, sem
+}
+
+// RunWorkloadWithExternal runs the no-cache + AgentCache results (as RunWorkload)
+// and, when ext is non-nil, ALSO scores an external baseline over the same
+// workload, appended as a third row. ext nil is exactly RunWorkload (network-free
+// default). The external runner's token/USD numbers are left zero: the bench does
+// not control the external proxy's upstream, so only hit-rate and the EXACT
+// FP-rate (served answer vs ground truth) are measured for it.
+func RunWorkloadWithExternal(w Workload, threshold float64, latency time.Duration, ext Runner) WorkloadReport {
+	rep := RunWorkload(w, threshold, latency)
+	if ext == nil {
+		return rep
+	}
+	extOut := ext.Run(w.Samples)
+	rep.Results = append(rep.Results, scoreOutcomes(ext.Name(), w, extOut))
+	return rep
+}
+
+// scoreOutcomes folds per-request outcomes into a Result WITHOUT a bench Upstream
+// (used for the external baseline, whose upstream the bench does not own). It
+// reports hit-rate and the exact FP-rate against the workload ground truth;
+// UpstreamCalls/Tokens/TokenReduction stay zero (not measurable for the external
+// proxy).
+func scoreOutcomes(name string, w Workload, out []Outcome) Result {
+	r := Result{Runner: name, Requests: len(out)}
+	lats := make([]time.Duration, 0, len(out))
+	for i, o := range out {
+		lats = append(lats, o.Latency)
+		if !o.Hit {
+			continue
+		}
+		r.Hits++
+		if i < len(w.Samples) && o.Answer != w.Answers[w.Samples[i].Intent] {
+			r.FalsePos++
+		}
+	}
+	if r.Requests > 0 {
+		r.HitRate = float64(r.Hits) / float64(r.Requests)
+	}
+	if r.Hits > 0 {
+		r.FPRate = float64(r.FalsePos) / float64(r.Hits)
+	}
+	r.P50, r.P99 = percentile(lats, 0.50), percentile(lats, 0.99)
+	return r
+}
+
 // CoalesceResult reports the in-flight dedup win.
 type CoalesceResult struct {
 	Concurrent    int
