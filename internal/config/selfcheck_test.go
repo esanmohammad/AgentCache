@@ -26,13 +26,18 @@ func TestWarnings(t *testing.T) {
 			want:     "cost.refresh",
 		},
 		{
-			// Prefix-live is a working mode now (M16: Anthropic cache_control is
-			// injected). The only remaining prefix warning is for EXPLICIT Gemini
-			// cachedContent, which is not built — and Default() sets the threshold.
-			name:     "prefix live with gemini explicit threshold warns it is not built",
-			mutate:   func(c *Config) { c.Routes.Prefix.Mode = ModeLive },
+			// Enabling the explicit Gemini cachedContent lane (M23) without live mode
+			// warns it will not inject (it only acts on a confirmed prefix in live mode).
+			name: "gemini explicit cache enabled but prefix not live",
+			mutate: func(c *Config) {
+				c.Embedder.Path = ""
+				c.Embedder.Model = ""
+				c.Cost.PricesPath = "x.json"
+				c.Routes.Prefix.Mode = ModeShadow
+				c.Routes.Prefix.GeminiExplicitCache = true
+			},
 			embedder: "bag",
-			want:     "gemini_min_explicit_tokens",
+			want:     "gemini_explicit_cache",
 		},
 		{
 			// Prefix-live WITHOUT the explicit Gemini threshold is clean — Anthropic

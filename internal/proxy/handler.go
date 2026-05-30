@@ -28,6 +28,7 @@ import (
 	"agentcache/internal/classifier"
 	"agentcache/internal/cost"
 	"agentcache/internal/dashboard"
+	"agentcache/internal/gemcache"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/redact"
@@ -90,6 +91,13 @@ type Handler struct {
 	// X-AgentCache-Request-Id header on the upstream request (M19). It NEVER carries
 	// the tenant or any credential. Default off.
 	forwardReqID bool
+	// gemCache, when set, manages Gemini EXPLICIT cachedContents resources off the
+	// hot path (M23): on a confirmed stable prefix it asynchronously creates a
+	// cachedContent for the request's systemInstruction+tools and, once ready,
+	// references it in the OUTBOUND body (stripping those fields). nil = off (the
+	// default; it is billable + makes outbound calls, so it is on-when-configured).
+	// Like the prefix lane it never serves from cache and never affects the key.
+	gemCache *gemcache.Manager
 }
 
 // SetObservability installs the tracer and audit log (M19). Both are nil-safe: a
@@ -105,6 +113,11 @@ func (h *Handler) SetObservability(tracer obs.Tracer, audit *obs.AuditLog) {
 // SetForwardRequestID controls whether the correlation id is forwarded upstream
 // in the X-AgentCache-Request-Id header (M19). Default off. Wiring-time only.
 func (h *Handler) SetForwardRequestID(v bool) { h.forwardReqID = v }
+
+// SetGeminiCache installs the Gemini explicit cachedContents manager (M23). nil
+// leaves the lane off (the default). Wiring-time only — h.gemCache is then read
+// without synchronization on the hot path.
+func (h *Handler) SetGeminiCache(m *gemcache.Manager) { h.gemCache = m }
 
 // SetObservers wires the dashboard stats collector and cost engine (M10). Both
 // are optional: with neither set, the handler records nothing beyond the base
@@ -262,6 +275,20 @@ func keyFingerprint(cred string) string {
 	}
 	sum := sha256.Sum256([]byte(cred))
 	return hex.EncodeToString(sum[:])[:12]
+}
+
+// geminiCacheKey builds the tenant-isolated key under which a Gemini cachedContents
+// resource is tracked (M23). It is tenant-FIRST and length-prefixed so one tenant's
+// resource can never be referenced for another, sub-partitioned by the (already
+// non-reversible) caller fingerprint and model, and salted with a hash of the
+// create body so a changed system/tools prefix maps to a distinct resource. It is
+// an in-process map key (never sent upstream), but follows the same injective
+// discipline as every other isolation key in the system.
+func geminiCacheKey(tenant, callerFp, model string, createBody []byte) string {
+	sum := sha256.Sum256(createBody)
+	return fmt.Sprintf("%d:%s%d:%s%d:%s%s",
+		len(tenant), tenant, len(callerFp), callerFp, len(model), model,
+		hex.EncodeToString(sum[:12]))
 }
 
 // New builds a Handler. eng may be nil to disable the shadow/learning layer.
@@ -492,6 +519,12 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		//     miss; it never changes which response we serve, so it is safe even on a
 		//     live hit (which short-circuits before any upstream call). Off/shadow
 		//     modes meter confirmations without rewriting the body.
+		// gemInjectedKey is the gemcache key whose resource was referenced in this
+		// request's OUTBOUND body (M23), or "" if none. If the upstream then rejects the
+		// request, the handler invalidates this key so a server-side resource drop
+		// self-heals (recreated on the next Reference) instead of failing every matching
+		// miss until local expiry.
+		var gemInjectedKey string
 		if h.prefix != nil {
 			if pmode := h.cls.PathMode(cache.PathPrefix, req); pmode != cache.ModeOff {
 				if boundary, stable := h.prefix.Observe(tenant, prefixAPIKey(clientCred), req.Raw); stable && boundary > 0 {
@@ -500,6 +533,30 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 						if injected := ad.InjectPrefixCache(req, boundary); len(injected) > 0 && !bytes.Equal(injected, req.Raw) {
 							ur.body = injected
 							h.metrics.PrefixInjected.WithLabelValues(provLabel).Inc()
+						}
+						// Gemini explicit cachedContent (M23): on the same confirmed-prefix
+						// signal, reference a ready cachedContents resource (created off the
+						// hot path) and strip the system+tools it now provides. Only mutates
+						// the OUTBOUND body; keying is from req, never ur.body. The effective
+						// upstream credential (proxy-keys substitute, else the client's own)
+						// authenticates the async create — tenant-isolated by the key below.
+						if h.gemCache != nil {
+							if ga, ok := ad.(*provider.GeminiAdapter); ok {
+								if createBody, ok := ga.BuildCachedContent(req.Raw, req.Model, h.gemCache.TTLString()); ok {
+									cred := clientCred
+									if ur.upstreamKey != "" {
+										cred = ur.upstreamKey
+									}
+									key := geminiCacheKey(tenant, prefixAPIKey(clientCred), req.Model, createBody)
+									if name := h.gemCache.Reference(ga.CachedContentsURL(), key, createBody, cred); name != "" {
+										if rewritten, ierr := ga.InjectCachedContent(ur.body, name); ierr == nil && len(rewritten) > 0 {
+											ur.body = rewritten
+											gemInjectedKey = key
+											h.metrics.PrefixInjected.WithLabelValues(provLabel).Inc()
+										}
+									}
+								}
+							}
 						}
 					}
 				}
@@ -645,6 +702,15 @@ func (h *Handler) handle(ad provider.Adapter) http.HandlerFunc {
 		if derr != nil {
 			var rp *rawPassthrough
 			if errors.As(derr, &rp) {
+				// Reference-side fail-open (M23): the upstream rejected a request whose
+				// body referenced an injected cachedContents resource. Drop the tracked
+				// resource so the next Reference recreates it — this self-heals a
+				// server-side resource drop (eviction/delete/quota) instead of re-failing
+				// every matching miss until local expiry. Invalidating on any rejection is
+				// safe (a recreate is at worst one wasted, fail-open create).
+				if gemInjectedKey != "" && h.gemCache != nil {
+					h.gemCache.Invalidate(gemInjectedKey)
+				}
 				writeRaw(w, rp)
 				h.observe(start, string(dec.Path), provLabel, "passthrough")
 				h.account(tenant, string(dec.Path), provLabel, "passthrough", nil)

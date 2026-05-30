@@ -146,15 +146,28 @@ routes:
     # prefix it lets the adapter splice the provider's NATIVE prefix-cache marker
     # into the outbound request. mode gates injection: off = detect nothing,
     # shadow = meter confirmations only, live = inject. Real for Anthropic
-    # (cache_control); OpenAI & Gemini cache prefixes automatically, so their
-    # adapters inject nothing (the prefix_confirmed >> prefix_injected metric gap
-    # is expected). Explicit Gemini cachedContent is a roadmap item (not built).
+    # (cache_control); OpenAI & Gemini cache prefixes IMPLICITLY/automatically, so
+    # their adapters inject nothing for implicit caching (the prefix_confirmed >>
+    # prefix_injected metric gap is expected). Gemini EXPLICIT cachedContent IS
+    # built (M23) and opt-in via gemini_explicit_cache below.
     mode: live
     min_prefix_bytes: 1024 # min stable common-prefix length (bytes) worth caching
     confirmations: 3 # consecutive observations a prefix must persist before it injects
     window: 8 # rolling per-(tenant,caller) body window the common prefix is measured over
     anthropic_ttl: 1h # ttl in the injected cache_control marker ("5m"|"1h"; ""=default 5m)
-    gemini_min_explicit_tokens: 2048 # advisory; explicit cachedContent is not built
+    gemini_min_explicit_tokens: 2048 # advisory only (a sizing hint); the lane below caches system+tools regardless
+    # Gemini EXPLICIT cachedContent lane (M23). DEFAULT OFF and on-when-configured:
+    # it is BILLABLE (Gemini charges for cached-content storage) and makes outbound
+    # API calls, so it is not enabled implicitly. When true AND mode: live, a
+    # confirmed stable prefix triggers an ASYNCHRONOUS, off-hot-path create of a
+    # cachedContents resource for the request's systemInstruction + tools (never the
+    # per-request contents), authenticated with the caller's OWN upstream credential
+    # and tracked tenant-first; once ready, later requests reference it (system+tools
+    # stripped from the outbound body). Fail-open: a create error just leaves the
+    # request un-rewritten. Never serves from cache, never changes the cache key.
+    # NOTE: validate field semantics against the live Gemini API on first real use.
+    gemini_explicit_cache: false
+    gemini_cache_ttl: 1h # lifetime of a created cachedContents resource (recreated before expiry)
   semantic:
     mode: shadow # promote to live once thresholds are learned
     threshold: 0.95

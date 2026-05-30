@@ -33,6 +33,7 @@ import (
 	"agentcache/internal/cost"
 	"agentcache/internal/dashboard"
 	"agentcache/internal/embed"
+	"agentcache/internal/gemcache"
 	"agentcache/internal/obs"
 	"agentcache/internal/provider"
 	"agentcache/internal/proxy"
@@ -453,6 +454,18 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// Never serves from cache and never affects the cache key.
 	h.SetPrefixDetector(prefix.New(
 		cfg.Routes.Prefix.MinPrefixBytes, cfg.Routes.Prefix.Confirmations, cfg.Routes.Prefix.Window))
+
+	// Gemini explicit cachedContents lane (M23, default off — billable + outbound
+	// calls, so on-when-configured). Active only when routes.prefix.mode is live AND
+	// gemini_explicit_cache is set; the manager creates resources off the hot path,
+	// authenticated per-tenant, and fails open. ctx cancels in-flight creates on
+	// shutdown.
+	if cfg.Routes.Prefix.GeminiExplicitCache && cfg.Routes.Prefix.Mode == config.ModeLive {
+		gcTTL := cfg.Routes.Prefix.GeminiCacheTTL.D()
+		gm := gemcache.New(ctx, gcTTL, 0, log)
+		h.SetGeminiCache(gm)
+		log.Info("gemini explicit cachedContent lane enabled", "ttl", gm.TTLString())
+	}
 
 	// Observability wiring (M19): the tracer (no-op default) brackets classify/
 	// lookup/upstream/store; the audit log records auth denials; the correlation id

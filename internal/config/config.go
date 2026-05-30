@@ -241,11 +241,23 @@ type RouteCfg struct {
 	// Window is the prefix detector's rolling per-(tenant,caller) body window
 	// (M16); a stable common prefix must persist across Confirmations of these.
 	// Read by routes.prefix only (default 8).
-	Window            int     `yaml:"window,omitempty"`
-	AnthropicTTL      string  `yaml:"anthropic_ttl,omitempty"`
-	GeminiMinExplicit int     `yaml:"gemini_min_explicit_tokens,omitempty"`
-	Threshold         float64 `yaml:"threshold,omitempty"`
-	Hybrid            Hybrid  `yaml:"hybrid,omitempty"`
+	Window            int    `yaml:"window,omitempty"`
+	AnthropicTTL      string `yaml:"anthropic_ttl,omitempty"`
+	GeminiMinExplicit int    `yaml:"gemini_min_explicit_tokens,omitempty"`
+	// GeminiExplicitCache enables the Gemini EXPLICIT cachedContents lane (M23) on
+	// the prefix route: on a confirmed stable prefix the proxy asynchronously creates
+	// a cachedContents resource for the request's systemInstruction+tools and
+	// references it on later requests (stripping those fields from the outbound body).
+	// Default OFF — it is BILLABLE (Gemini charges for cached-content storage) and
+	// makes outbound API calls, so it is on-when-configured, not a hidden flag. Read
+	// by routes.prefix only; requires mode: live and is fail-open (never serves from
+	// cache, never affects the cache key).
+	GeminiExplicitCache bool `yaml:"gemini_explicit_cache,omitempty"`
+	// GeminiCacheTTL is the lifetime of a created cachedContents resource (M23). The
+	// manager recreates a resource before this elapses. Default 1h when unset.
+	GeminiCacheTTL Duration `yaml:"gemini_cache_ttl,omitempty"`
+	Threshold      float64  `yaml:"threshold,omitempty"`
+	Hybrid         Hybrid   `yaml:"hybrid,omitempty"`
 	// NegationGuard enables the antonym/negation serve veto on the semantic lane
 	// (turns a hit into a miss when query and candidate differ in a negation/antonym
 	// token). Default ON (a safety veto). Read by routes.semantic only.

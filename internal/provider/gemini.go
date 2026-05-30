@@ -49,6 +49,12 @@ func (a *GeminiAdapter) Routes() []Route {
 // Upstream returns the configured upstream base URL.
 func (a *GeminiAdapter) Upstream() string { return a.upstream }
 
+// CachedContentsURL is the explicit-cache resource endpoint for this upstream
+// (M23): the /v1beta/cachedContents collection the manager POSTs to.
+func (a *GeminiAdapter) CachedContentsURL() string {
+	return strings.TrimRight(a.upstream, "/") + "/v1beta/cachedContents"
+}
+
 // ModelFromPath extracts the model name from a Gemini request URL path. The
 // model is the segment after the final "/models/", with everything from the
 // first ":" (the action, e.g. ":generateContent") onward stripped. This is
@@ -158,7 +164,19 @@ type gemRequest struct {
 	SystemInstruction *gemContent          `json:"systemInstruction,omitempty"`
 	Tools             []gemReqTool         `json:"tools,omitempty"`
 	GenerationConfig  *gemGenerationConfig `json:"generationConfig,omitempty"`
+	// CachedContent references an explicit cachedContents resource (M23). When set,
+	// the server prepends the cached systemInstruction/tools/contents, so the request
+	// must NOT also resend them. Round-tripped so a client that already uses explicit
+	// caching is passed through untouched.
+	CachedContent string `json:"cachedContent,omitempty"`
 }
+
+// The body POSTed to /v1beta/cachedContents to create an explicit cache resource
+// (M23) is built field-by-field as a map in BuildCachedContent (so the cached
+// systemInstruction/tools are carried VERBATIM, never re-serialized through a
+// lossy struct). Its shape is {model, systemInstruction?, tools?, ttl}: the proxy
+// caches only the stable, high-value prefix — system instruction + tool
+// declarations — never the per-request contents.
 
 // ParseRequest decodes a Gemini generateContent request body into a
 // CanonicalRequest. systemInstruction.parts text becomes System; contents[]
@@ -667,18 +685,116 @@ func (a *GeminiAdapter) EncodeStream(resp *CanonicalResponse, w io.Writer, pace 
 	return nil
 }
 
-// InjectPrefixCache returns the request body unchanged. Explicit cachedContent
-// injection (Pattern 1 for Gemini: create a cachedContent resource for stable
-// prefixes ≥2048 tokens, then reference it via the request's cachedContent
-// field) is a later milestone. For now Gemini's implicit caching applies
-// automatically, so the adapter only needs the canonicalized body. The boundary
-// argument is accepted for interface symmetry and is not used.
+// InjectPrefixCache returns the request body unchanged. Gemini's IMPLICIT prefix
+// caching applies automatically (so byte-boundary splicing à la Anthropic
+// cache_control is a no-op here), and EXPLICIT cachedContent is handled out-of-band
+// by the off-hot-path manager via BuildCachedContent / InjectCachedContent (M23),
+// not in this synchronous, network-free method. The boundary argument is accepted
+// for interface symmetry and is not used.
 func (a *GeminiAdapter) InjectPrefixCache(req *CanonicalRequest, boundary int) []byte {
 	_ = boundary
 	if req == nil {
 		return nil
 	}
 	return req.Raw
+}
+
+// BuildCachedContent (M23) returns the JSON body to POST to /v1beta/cachedContents
+// for raw's stable prefix — the systemInstruction + tool declarations only, never
+// the per-request contents. ok is false when there is nothing worth caching (no
+// system instruction and no tools) or when the request ALREADY references a
+// cachedContent resource (so the proxy never re-caches a client's own explicit
+// cache). model is the resolved model id (the resource is project- and
+// model-scoped); ttl is a Go-style duration rendered as seconds (e.g. "3600s").
+//
+// The returned body is independent of any per-request turn, so the resource it
+// creates is reusable for every request that shares this system+tools prefix —
+// which is exactly what makes it safe to reference later without re-sending them.
+func (a *GeminiAdapter) BuildCachedContent(raw []byte, model, ttl string) ([]byte, bool) {
+	// Operate on a field map (not the typed gemRequest) so the cached systemInstruction
+	// and tools are carried VERBATIM — any sub-field the typed struct does not model
+	// (e.g. inline data, future part kinds) is preserved exactly, so the cached prefix
+	// is byte-faithful to what the client sent.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, false
+	}
+	if _, already := obj["cachedContent"]; already {
+		return nil, false // client already uses explicit caching; do not double-cache
+	}
+	si, hasSI := obj["systemInstruction"]
+	tools, hasTools := obj["tools"]
+	hasSI = hasSI && !isEmptyJSON(si)
+	hasTools = hasTools && !isEmptyJSON(tools)
+	if !hasSI && !hasTools {
+		return nil, false // nothing stable to cache
+	}
+	out := map[string]json.RawMessage{}
+	out["model"], _ = json.Marshal(geminiModelResourceName(model))
+	if hasSI {
+		out["systemInstruction"] = si
+	}
+	if hasTools {
+		out["tools"] = tools
+	}
+	out["ttl"], _ = json.Marshal(ttl)
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// InjectCachedContent (M23) rewrites raw to reference an already-created
+// cachedContents resource: it sets the top-level cachedContent field and STRIPS the
+// systemInstruction + tools that the resource now provides (the server prepends
+// them), preserving EVERY OTHER field verbatim (contents, generationConfig,
+// safetySettings, toolConfig, …). It edits a field map rather than round-tripping
+// the typed gemRequest, so a request field the struct does not model is never
+// silently dropped from the OUTBOUND body. It mutates only the body sent upstream on
+// a miss — never the keying request — so the cache key is unchanged (see the
+// handler's prefix-assist invariants).
+func (a *GeminiAdapter) InjectCachedContent(raw []byte, resourceName string) ([]byte, error) {
+	if resourceName == "" {
+		return raw, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("gemini: inject cachedContent: %w", err)
+	}
+	delete(obj, "systemInstruction") // now supplied by the cached resource
+	delete(obj, "tools")             // now supplied by the cached resource
+	ref, _ := json.Marshal(resourceName)
+	obj["cachedContent"] = ref
+	return json.Marshal(obj)
+}
+
+// isEmptyJSON reports whether a JSON value is absent for caching purposes: null, an
+// empty object, or an empty array. It COMPACTS first (json.Compact removes
+// insignificant whitespace) so a padded empty like "[ ]", "{ }", or "[\n]" — which
+// json.RawMessage preserves byte-for-byte — is correctly classified as empty and
+// does not trigger a pointless (and server-rejected) cache create. An unparseable
+// value is treated as empty (nothing safe to cache).
+func isEmptyJSON(b json.RawMessage) bool {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, b); err != nil {
+		return true
+	}
+	switch buf.String() {
+	case "", "null", "{}", "[]":
+		return true
+	default:
+		return false
+	}
+}
+
+// geminiModelResourceName normalizes a model id to the "models/<id>" resource form
+// the cachedContents API expects, leaving an already-qualified name untouched.
+func geminiModelResourceName(model string) string {
+	if model == "" || strings.HasPrefix(model, "models/") {
+		return model
+	}
+	return "models/" + model
 }
 
 // Pricing reports per-1M-token costs. The cost engine is deferred, so this
