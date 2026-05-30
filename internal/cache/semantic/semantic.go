@@ -78,6 +78,10 @@ type Path struct {
 	// (purely in-process indexes). Read-only after wiring.
 	dist Distributor
 
+	// ttlCtl, when set, derives a per-route store TTL from the configured base TTL
+	// (M12 adaptive TTL). nil = static ttl. Read-only after wiring.
+	ttlCtl cache.TTLController
+
 	mu      sync.Mutex
 	corpora map[string]*corpus
 
@@ -125,6 +129,22 @@ type ThresholdFunc func(req *provider.CanonicalRequest) (float64, bool)
 // called during wiring, before the path serves traffic; it is not safe to change
 // concurrently with Lookup.
 func (p *Path) SetThresholdFunc(fn ThresholdFunc) { p.thresholdFn = fn }
+
+// SetTTLController installs an adaptive-TTL controller (M12). Like the other
+// wiring setters it must be called before the path serves traffic (read-only
+// afterwards). When unset the lane stores with the static configured TTL.
+func (p *Path) SetTTLController(c cache.TTLController) { p.ttlCtl = c }
+
+// effectiveTTL returns the per-route TTL for req, falling back to the static
+// configured TTL when no controller is wired (the default).
+func (p *Path) effectiveTTL(req *provider.CanonicalRequest) time.Duration {
+	if p.ttlCtl == nil {
+		return p.ttl
+	}
+	return p.ttlCtl.TTLFor(cache.Route{
+		Path: cache.PathSemantic, Provider: string(req.Provider), Model: req.Model, Tenant: req.Tenant,
+	}, p.ttl)
+}
 
 // serveThreshold resolves the effective serve threshold for req: the learned
 // threshold when available, else the configured static threshold.
@@ -313,7 +333,10 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	if err != nil {
 		return fmt.Errorf("semantic: marshal: %w", err)
 	}
-	if err := p.kv.Set(ctx, valueKey(id), b, p.ttl); err != nil {
+	// One per-route TTL for both the body and the replicated vector so they expire
+	// together (the no-orphaned-vector invariant below).
+	ttl := p.effectiveTTL(req)
+	if err := p.kv.Set(ctx, valueKey(id), b, ttl); err != nil {
 		return fmt.Errorf("semantic: set %q: %w", id, err)
 	}
 	c := p.corpus(ns, true)
@@ -327,7 +350,7 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	// the same TTL as the body so the two expire together (no orphaned vectors),
 	// and is asynchronous so a slow shared store never blocks the request.
 	if p.dist != nil {
-		p.dist.Replicate(id, vec, meta, p.ttl)
+		p.dist.Replicate(id, vec, meta, ttl)
 	}
 	if p.hybrid {
 		tokens := embed.Tokenize(qtext)

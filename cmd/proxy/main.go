@@ -208,6 +208,20 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		}
 	}
 
+	// Adaptive TTL (M12, off by default): size tool & semantic store TTLs from the
+	// live shadow match-rate under the FP budget. Fail-safe — the controller returns
+	// the static base TTL until a route accumulates enough shadow evidence.
+	if cfg.Learning.AdaptiveTTL {
+		if tp, ok := paths[cache.PathTool].(*tool.Path); ok {
+			tp.SetTTLController(eng)
+		}
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			sp.SetTTLController(eng)
+		}
+		log.Info("adaptive TTL enabled",
+			"ttl_min", cfg.Learning.TTLMin.D(), "ttl_max", cfg.Learning.TTLMax.D(), "fp_budget", cfg.Learning.FPBudget)
+	}
+
 	h := proxy.New(reg, cls, paths, group, metrics, log, eng)
 
 	// Auth & tenancy (PLAN.md §12). Passthrough is the single-tenant default

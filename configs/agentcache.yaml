@@ -87,6 +87,8 @@ learning:
   window: 500 # per-route rolling sample capacity
   ttl_min: 1m
   ttl_max: 1h
+  adaptive_ttl: false # size store TTLs from the live shadow match-rate under fp_budget;
+  # default off (static ttl). Only acts once a route reaches min_support samples.
 
 auth:
   mode: passthrough # or proxy_keys

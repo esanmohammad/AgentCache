@@ -141,6 +141,20 @@ func (e *Engine) SuggestTTL(route Route, base time.Duration) time.Duration {
 	return e.ttl.TTL(route, base)
 }
 
+// TTLFor adapts SuggestTTL to the cache.TTLController seam so the tool and
+// semantic lanes can size their store TTLs from the live shadow match-rate
+// without importing shadow (M12). The cache.Route and shadow.Route fields are
+// identical, so the mapping is mechanical. Fail-safe: returns base until a route
+// accumulates enough shadow evidence (inherited from TTLController.TTL).
+func (e *Engine) TTLFor(route cache.Route, base time.Duration) time.Duration {
+	return e.SuggestTTL(Route{
+		Path: route.Path, Provider: route.Provider, Model: route.Model, Tenant: route.Tenant,
+	}, base)
+}
+
+// Compile-time assertion that Engine satisfies the cache-layer TTL seam.
+var _ cache.TTLController = (*Engine)(nil)
+
 // MatchRate exposes the current rolling match-rate and sample count for route.
 func (e *Engine) MatchRate(route Route) (float64, int) { return e.rec.MatchRate(route) }
 

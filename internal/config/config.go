@@ -156,6 +156,11 @@ type Learning struct {
 	// TTLMin / TTLMax bound the adaptive TTL (defaults 1m / 1h).
 	TTLMin Duration `yaml:"ttl_min"`
 	TTLMax Duration `yaml:"ttl_max"`
+	// AdaptiveTTL, when true, sizes tool & semantic store TTLs from the live
+	// shadow match-rate (shrinking under fp_budget) instead of the static
+	// configured TTL. Default false. Only takes effect once a route reaches
+	// min_support shadow samples (until then the controller returns the base TTL).
+	AdaptiveTTL bool `yaml:"adaptive_ttl"`
 }
 
 // Duration is a time.Duration that (un)marshals from human-friendly strings

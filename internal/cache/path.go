@@ -4,6 +4,7 @@ package cache
 
 import (
 	"context"
+	"time"
 
 	"agentcache/internal/provider"
 )
@@ -57,4 +58,23 @@ type Decision struct {
 	Path Name
 	Mode Mode
 	Key  string // optional, for logging/metrics
+}
+
+// Route describes the unit a per-entry TTL decision is scoped to. It mirrors
+// shadow.Route but lives here so cache lanes can consult a TTL seam without
+// importing shadow (shadow already imports cache; the reverse would cycle).
+type Route struct {
+	Path     Name
+	Provider string
+	Model    string
+	Tenant   string
+}
+
+// TTLController derives a per-route store TTL from a lane's configured base TTL
+// (M12 adaptive TTL, PLAN.md §10). Implementations MUST fail safe: return base
+// unchanged when there is insufficient evidence to shrink it. A nil controller
+// means "use the static configured TTL". Implemented by shadow.Engine. A TTL is
+// a duration, never part of a key, so it has no tenant-isolation surface.
+type TTLController interface {
+	TTLFor(route Route, base time.Duration) time.Duration
 }

@@ -34,6 +34,9 @@ import (
 type Path struct {
 	kv  store.KV
 	ttl time.Duration
+	// ttlCtl, when set, derives a per-route store TTL from the configured base TTL
+	// (M12 adaptive TTL). nil = static ttl. Read-only after wiring.
+	ttlCtl cache.TTLController
 }
 
 // Compile-time assertion that Path satisfies the cache.Path contract.
@@ -48,6 +51,22 @@ func New(kv store.KV, ttl time.Duration) *Path {
 
 // Name reports the cache path identity.
 func (p *Path) Name() cache.Name { return cache.PathTool }
+
+// SetTTLController installs an adaptive-TTL controller (M12). It must be called
+// during wiring (read-only afterwards, not safe to change concurrently with
+// Store). When unset the lane stores with the static configured TTL.
+func (p *Path) SetTTLController(c cache.TTLController) { p.ttlCtl = c }
+
+// effectiveTTL returns the per-route TTL for req, falling back to the static
+// configured TTL when no controller is wired (the default).
+func (p *Path) effectiveTTL(req *provider.CanonicalRequest) time.Duration {
+	if p.ttlCtl == nil {
+		return p.ttl
+	}
+	return p.ttlCtl.TTLFor(cache.Route{
+		Path: cache.PathTool, Provider: string(req.Provider), Model: req.Model, Tenant: req.Tenant,
+	}, p.ttl)
+}
 
 // key composes the storage key for req:
 //
@@ -102,7 +121,7 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	if err != nil {
 		return fmt.Errorf("tool cache: marshal response: %w", err)
 	}
-	if err := p.kv.Set(ctx, k, b, p.ttl); err != nil {
+	if err := p.kv.Set(ctx, k, b, p.effectiveTTL(req)); err != nil {
 		return fmt.Errorf("tool cache: set %q: %w", k, err)
 	}
 	return nil
