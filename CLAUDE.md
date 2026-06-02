@@ -145,6 +145,17 @@ bench/{REPORT,LIVE_REPORT}.md  checked-in sample benchmark runs
   go-redis test-transitive dep.
 - **bbolt has no native TTL** — values carry an 8-byte big-endian expiry header
   checked on read.
+- **Never `json.Marshal` bytes that participate in a key.** `encoding/json` lossily
+  replaces invalid UTF-8 with U+FFFD, so two distinct byte strings can marshal
+  identically — a keying non-injectivity. `keying.ToolSetHash` hit this (two distinct
+  invalid-UTF-8 tool names collided onto one tool-set fingerprint / semantic
+  namespace; found by `FuzzNsKeyIsolation`). The fix is the standing rule: hash a
+  **length-prefixed raw-byte** encoding (`fmt %s` writes bytes verbatim), never a
+  json-marshaled one. (Not a tenant breach — the tenant axis is length-prefixed and
+  injective for all bytes, and JSON parsing normalizes invalid UTF-8 before keying —
+  but it violated the injectivity invariant.) Isolation key surfaces have fuzz
+  coverage: `FuzzExactKeyIsolation`, `FuzzFailureKeyIsolation`, `FuzzNsKeyIsolation`,
+  `FuzzTenantOfKeyIsolation`, + the end-to-end `TestTenantIsolationProperty_*`.
 
 ---
 

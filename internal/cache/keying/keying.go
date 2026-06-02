@@ -49,10 +49,7 @@ func RawHash(req *provider.CanonicalRequest) (string, error) {
 // A request with no tools returns the empty-set hash (a fixed constant), so
 // tool-less traffic all shares one namespace exactly as before.
 func ToolSetHash(req *provider.CanonicalRequest) string {
-	type nt struct {
-		Name   string `json:"name"`
-		Schema string `json:"schema,omitempty"`
-	}
+	type nt struct{ name, schema string }
 	items := make([]nt, 0, len(req.Tools))
 	for _, t := range req.Tools {
 		schema := ""
@@ -63,17 +60,27 @@ func ToolSetHash(req *provider.CanonicalRequest) string {
 				schema = string(t.Schema)
 			}
 		}
-		items = append(items, nt{Name: t.Name, Schema: schema})
+		items = append(items, nt{name: t.Name, schema: schema})
 	}
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].Name != items[j].Name {
-			return items[i].Name < items[j].Name
+		if items[i].name != items[j].name {
+			return items[i].name < items[j].name
 		}
-		return items[i].Schema < items[j].Schema
+		return items[i].schema < items[j].schema
 	})
-	b, _ := json.Marshal(items) // []nt always marshals
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	// Hash a LENGTH-PREFIXED encoding of the raw name + canonical-schema bytes — NOT
+	// json.Marshal, which lossily replaces invalid UTF-8 with U+FFFD and would collide
+	// two distinct (invalid-UTF-8) tool names onto one fingerprint. Length-prefixing
+	// every field (and the set size) keeps the digest injective over the tool SET for
+	// ANY byte content, honoring the keying invariant unconditionally (found by
+	// FuzzNsKeyIsolation). The leading count fixes the empty-set hash to a stable
+	// constant. fmt %s writes raw bytes verbatim (no UTF-8 coercion).
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:", len(items))
+	for _, it := range items {
+		fmt.Fprintf(h, "%d:%s%d:%s", len(it.name), it.name, len(it.schema), it.schema)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ExactKey is the isolation-salted exact key: the length-prefixed (tenant,
