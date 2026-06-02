@@ -44,6 +44,45 @@ this benchmark does NOT prove"** section. The key caveats:
 - **Latency ratios are memory-hit vs network-round-trip**, dominated by the
   simulated upstream latency — a plumbing demonstration, not an SLA.
 
+### Measured ONNX run (2026-06-02, `all-MiniLM-L6-v2`)
+
+The `reworded` workload was run with a **real** embedder for the first time — ONNX
+MiniLM provisioned locally (`-tags onnx`, `ORT_DYLIB_PATH` → the `onnxruntime_go`
+bundled `libonnxruntime`, model + `vocab.txt` fetched out of band and gitignored).
+`TestRewordedMeasuredRecall` records the result, and it is more honest — and more
+useful — than the original aspiration:
+
+- **Semantic capture is real.** At a recall-favoring cosine gate (0.50) the model
+  recalls **~50% (9/18)** of the disjoint-vocabulary paraphrases — the lexical bag
+  baseline is *required to miss* these (the DIAGNOSTIC asserts < 10%). A real
+  embedder clearly captures meaning, not token overlap. (11 of the 18 clear the 0.50
+  floor against *their own* canonical in the table below; recall counts the 9 whose
+  nearest neighbour across **all** clusters is still their own cluster — the other 2
+  are pulled to a closer entry in a *different* cluster and serve the wrong answer.)
+- **But cosine alone cannot bound the dangerous FP class.** The corpus's hard
+  negatives are surface-near-identical **entity swaps**, and their cosine is
+  **interleaved with — and usually exceeds —** the genuine paraphrases':
+
+  | Cluster (canonical) | Paraphrase cosines (disjoint vocab) | Hard-neg cosine (1 word swapped) |
+  |---|---|---|
+  | capital of **France** | 0.713 · 0.646 · 0.559 | **0.673** (Germany) |
+  | sort linked list **efficiently** | 0.458 · 0.589 · 0.568 | **0.814** (alphabetically) |
+  | **photosynthesis** for a plant | 0.605 · 0.546 · 0.583 | **0.717** (respiration) |
+  | **crashing** worker | 0.397 · 0.552 · 0.419 | **0.745** (slow) |
+  | duplicate **emails** | 0.476 · 0.628 · 0.527 | **0.661** (phone) |
+  | two writes **atomic** | 0.408 · 0.405 · 0.253 | **0.678** (reads consistent) |
+
+  So there is **no single cosine threshold** that recalls paraphrases while rejecting
+  the entity swaps: the recall gate (0.50) also serves **all 6/6** hard-negative FPs,
+  and the FP-free gate (0.85) recalls **0%**. The negation/antonym guard does not
+  help — these differ by *entities/content nouns*, not polarity tokens. **This is
+  exactly why the semantic lane ships in `shadow` and is gated by the threshold
+  learner + drift auto-demote, not a fixed cosine floor** — a real embedder makes
+  paraphrase matching *possible*, but the entity-swap residual is bounded by the
+  safety layer, not by the embedding itself. CI compiles the `onnx` tag and runs the
+  pure-Go tokenizer/pooling tests, but does not run inference (no native lib/model
+  provisioned in CI).
+
 An **external baseline** (LiteLLM, a GPTCache wrapper, Helicone) plugs in behind
 the `Runner` seam: point its upstream at the bench's fake-upstream URL and pass
 `-external-url`; the runner reads an explicit cache-hit header (`x-litellm-cache-hit`

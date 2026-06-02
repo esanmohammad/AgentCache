@@ -6,14 +6,17 @@
 // a sibling vocab.txt. The default `go build ./...` excludes this file and ships
 // the lexical bag baseline, so the single static binary is preserved.
 //
-// NOTE: this tagged path is not compiled in the development environment that
-// authored it (no network for the onnxruntime_go module, no libonnxruntime). The
-// structure — tokenize -> int64 tensors -> session.Run -> masked mean-pool ->
-// L2-normalize — is conventional for MiniLM; validate the onnxruntime_go API
-// surface against the pinned version when you first `go get` it.
+// VALIDATED 2026-06-02 against onnxruntime_go v1.30.1 + a real all-MiniLM-L6-v2
+// model on arm64 macOS: the structure (tokenize -> int64 tensors -> session.Run ->
+// masked mean-pool -> L2-normalize) runs end-to-end and the embeddings recall the
+// reworded gold corpus's disjoint-vocab paraphrases (see internal/bench
+// TestRewordedMeasuredRecall and bench/README.md §"Measured ONNX run"). CI still
+// compiles this tag but does not run inference (no native lib/model provisioned
+// there), so re-validate the model's input/output names if you swap the model.
 //
 //	go get github.com/yalue/onnxruntime_go
 //	# install libonnxruntime; export ORT_DYLIB_PATH=/path/to/libonnxruntime.{so,dylib}
+//	# fetch a MiniLM model.onnx + sibling vocab.txt; point embedder.path at it
 //	go build -tags onnx ./...
 
 package embed

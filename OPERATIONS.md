@@ -155,3 +155,11 @@ serve time even if a mode flip says live (the bag-baseline serve veto). To promo
 Never promote semantic to live on the bag baseline (paraphrases miss; a one-token
 negation can false-hit). `allow_bag_live: true` overrides the guard — don't, except
 for experiments.
+
+Even a **real** embedder is not a license to skip shadow. The measured ONNX run
+(2026-06-02, `bench/README.md` §"Measured ONNX run") found that cosine alone cannot
+separate **entity-swap near-duplicates**: "What is the capital of Germany?" scores a
+*higher* cosine against a cached "…France?" than a genuine reword does. No fixed
+threshold gives recall without serving those FPs — which is the whole point of the
+shadow sampler + threshold learner + drift auto-demote. Prove the live match-rate in
+shadow per route before promoting, and keep drift demote armed.

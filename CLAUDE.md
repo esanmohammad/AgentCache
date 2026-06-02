@@ -228,8 +228,18 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
   lib (`onnxruntime_go` dlopen-loads at runtime), so `go build -tags onnx ./...` is
   a BLOCKING CI gate and the pure-Go core (WordPiece tokenizer + masked-mean-pool)
   is unit-tested under the tag. Only actual model INFERENCE needs cgo + a
-  `libonnxruntime` shared lib + a MiniLM model at RUNTIME — not provisioned here, so
-  the bench MEASURED recall test is not run in CI. The default build stays pure-Go.
+  `libonnxruntime` shared lib + a MiniLM model at RUNTIME — not provisioned in CI, so
+  the bench MEASURED recall test does not run there. The default build stays pure-Go.
+  **Inference WAS validated locally (2026-06-02, all-MiniLM-L6-v2):** the `reworded`
+  MEASURED test (`internal/bench` `TestRewordedMeasuredRecall`) now records the honest
+  finding — a real embedder recalls ~50% of disjoint-vocab paraphrases the bag misses
+  (<10%), but cosine **cannot** separate the entity-swap hard negatives (their cosine
+  ≥ the paraphrases', e.g. "capital of Germany" outscores a genuine reword of
+  "...France"), so NO single threshold yields recall without FP. That is the durable
+  reason semantic ships in `shadow` behind the threshold learner + drift demote, not a
+  fixed cosine floor (see `bench/README.md` §"Measured ONNX run"). `ORT_DYLIB_PATH`
+  points at the bundled `onnxruntime_go` dylib; the model + `vocab.txt` live under
+  `internal/bench/models/` (gitignored).
 - The **prefix lane is an assist lane, wired (M16)**: the detector is wired into the
   non-stream path (`handler.SetPrefixDetector`), and on a confirmed prefix the
   Anthropic adapter splices a real `cache_control` breakpoint into the **outbound
@@ -262,8 +272,10 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
   conflicting writes to one route are RESOLVED by last-writer-wins (the lower version
   is discarded by design), not totally-ordered; a replicated-log consensus layer
   (Raft) remains out of scope. ONNX model **inference** needs a native lib + model at
-  runtime (the tagged build + tokenizer/pooling unit tests run in CI, but not a real
-  inference). **OTel tracing** compiles + tests only under `-tags otel` (cache-
+  runtime (the tagged build + tokenizer/pooling unit tests run in CI; real inference
+  was validated locally 2026-06-02 but is not run in CI — it found that cosine alone
+  can't separate entity-swap near-duplicates, the shadow-mode residual). **OTel
+  tracing** compiles + tests only under `-tags otel` (cache-
   validated to build+run); the default `go list -deps` is asserted otel/onnx-free by
   the M22.1 CI deps-purity job. M23's cachedContents field semantics are unvalidated
   against the live Gemini API. The M22.9 embedder-identity hydration guard is a

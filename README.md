@@ -231,7 +231,11 @@ yourself: `go run ./cmd/livebench -provider anthropic,gemini,opencode`.
 > `-judge2`, or a human `-gold` set for a tighter, non-tautological figure. The
 > surface-variant "paraphrases" embed at cosine ~1.0 on the default bag-of-words
 > embedder (token-shuffles, not genuine rewordings); real paraphrase recall is the
-> `reworded` workload, MEASURED only with a real embedder (`-tags onnx`). See
+> `reworded` workload, MEASURED with a real embedder (`-tags onnx`). That run
+> (all-MiniLM-L6-v2) recalls ~50% of disjoint-vocab paraphrases the bag misses — but
+> shows cosine **cannot** separate entity-swap near-duplicates (a hard negative like
+> "capital of Germany" scores *higher* than a genuine reword of "capital of France"),
+> which is precisely why semantic stays in `shadow` behind the threshold learner. See
 > [bench/README.md](./bench/README.md) §Credibility.
 
 <div align="center">

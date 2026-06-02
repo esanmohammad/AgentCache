@@ -8,8 +8,12 @@ agentcache-proxy
 *.db
 agentcache.db
 
-# Bundled ONNX model (large; fetched separately)
+# Bundled ONNX model + tokenizer + runtime (large; fetched/provisioned
+# separately for the -tags onnx semantic build, never committed)
 /models/*.onnx
+internal/bench/models/
+*.dylib
+*.so
 
 # Editor / OS noise
 .DS_Store

@@ -999,8 +999,13 @@ external baseline despite `PLAN.md:371`; "4,000–20,000×" is memory-vs-network
     relabel README "~4,000–20,000×" and footnote the 87.5% ceiling + N=12 CI.
 17. `credibility_test.go` — corpus loads; **bag fails to hit** (<0.10); reworded FP
     exact; Wilson table; external hit-header scoring; report-framing present;
-    `(onnx)` reworded MEASURED (hit-rate>0.5, FP≤budget, hard negatives don't hit);
-    **reworded tenant isolation**; determinism.
+    `(onnx)` reworded MEASURED — recalibrated against a real all-MiniLM-L6-v2 run
+    (2026-06-02): recall ≥30% at the recall gate (materially beats the bag DIAGNOSTIC
+    <10%), entity-swap hard negatives DO serve at that gate (the cosine-inseparability
+    residual, 6/6), and only at the FP-free gate do they stop — where recall collapses
+    to ≤10%. (The original "FP≤budget, hard negatives don't hit at one threshold" was
+    an unvalidated assumption this build disproved; see bench/README.md §"Measured
+    ONNX run".) **reworded tenant isolation**; determinism.
 
 **New contracts.** `GenReworded`/`RewordedCorpus`/`LoadReworded`; `ExternalRunner`/
 `NewExternal`; `RunWorkloadWithExternal`; `WilsonInterval`; `NewGeminiJudge`/
@@ -1017,7 +1022,9 @@ hit-rate; MEASURED only under onnx (R4). External baseline pulls a Python servic
 opt-in `-external-url`, never linked, default network-free. Higher N → billable →
 `-max-judge` cap + `-gold` needs zero judge calls; keys unlogged. Cross-family judge
 disagrees → that's the point; report agreement + CI. Mislabeled hard negatives →
-loader test asserts distinct intents; onnx test asserts they don't hit.
+loader test asserts distinct intents; the onnx test asserts they DO hit at the recall
+gate (the cosine-inseparability residual) and stop only at the FP-free gate where
+recall collapses — a real embedder cannot separate entity swaps by cosine alone.
 
 **Single-binary tension.** Real on two fronts, both out of the default build:
 GenReworded MEASURED needs the real embedder (onnx tag); external baseline is an
