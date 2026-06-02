@@ -65,7 +65,8 @@ internal/classifier/         ordered first-match lane selection
 internal/cache/              Path/Mode contracts + Modes registry
   cache/{coalesce,tool,prefix,semantic}/   the lanes
   cache/{jcs,keying}/        canonicalization + hashing
-internal/store/              KV (ristretto/bbolt/redis) + VectorIndex + distributed
+internal/store/              KV (ristretto/bbolt/redis) + VectorIndex (Brute exact /
+                             NSW ANN, opt-in) + distributed
 internal/embed/              Embedder: bag baseline + onnx + remote HTTP backends
 internal/verify/             second-stage LLM-judge serve verifier (Tier-0 #1)
 internal/shadow/             learning/safety: logger, threshold, adaptive_ttl,
@@ -95,7 +96,11 @@ bench/{REPORT,LIVE_REPORT}.md  checked-in sample benchmark runs
 - `cache.Modes` — runtime mode registry; `Mode/Set/SetDefault/Default/Unset/
   Snapshot`. **The single source of truth for what serves.** The classifier reads
   it per request; drift auto-demote and the dashboard write to it.
-- `store.KV` — `Get/Set/Del`. `store.VectorIndex` — `Add/Search/Remove`.
+- `store.KV` — `Get/Set/Del`. `store.VectorIndex` — `Add/Search/Remove`; two impls:
+  `Brute` (exact O(n) cosine, default) and `NSW` (single-layer Navigable Small World
+  ANN, opt-in via `routes.semantic.index: hnsw`). Both built **per-namespace** by the
+  `newIndex` factory, so the choice never touches isolation; NSW is approximate (a
+  recall miss is a cache miss, never a wrong serve) and not order-independent.
 - `auth.Authenticator` — `Authenticate(*http.Request) (Identity, error)`.
 - The handler is extended via setters, not by widening `proxy.New(...)`:
   `SetAuth`, `SetObservers`, `EnableFailureCache`. Keep that pattern so existing
@@ -233,6 +238,36 @@ NEVER crosses tenants; in-binary TLS/mTLS + Redis password/TLS/DB; serve-side
 bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
 
 **Known roadmap gaps (what the docs must NOT overstate):**
+- **Tier-2 ANN vector index SHIPPED (2026-06-02, default-off):** `store.NSW`
+  (`internal/store/nsw.go`) is an in-process **single-layer Navigable Small World** ANN
+  index behind the existing `store.VectorIndex` interface, opt-in via
+  `routes.semantic.index: hnsw` (alias `nsw`; default `brute` = the exact O(n) scan).
+  Pure-Go, **`go.mod` unchanged**. It was DESIGNED by a judge-panel workflow (3 proposals
+  → adversarial critique → synthesis: single-layer over multi-layer HNSW for obvious
+  correctness) and REVIEWED by an adversarial find→verify workflow that confirmed 0
+  defects. The hard-won correctness points: the beam search TRAVERSES tombstoned nodes as
+  routing waypoints but only ADMITS live nodes to results (canonical hnswlib formulation —
+  skipping dead edges would collapse recall as tombstones accumulate to the 30% rebuild
+  threshold); neighbour selection uses the connectivity-preserving HEURISTIC (+ backfill),
+  not naive top-M, so pruning can't orphan bridge edges; replace = tombstone-old +
+  fresh-insert (no self-loop); deletion is tombstone + copy-out rebuild (no slot reuse, no
+  reverse-adjacency hunt); rebuild runs only on the write path (after a slow upstream
+  miss), never on the concurrent Search path. Search is **read-locked (RWMutex)** so
+  searches run concurrently — no RNG, no shared mutable search state — and is fully
+  deterministic given insert order. MEASURED: recall@1≈0.97 random / ≈1.0 clustered vs
+  Brute ground truth; search ~36× faster than Brute at 100k vectors and near-constant as
+  the corpus grows (`internal/store` `BenchmarkVectorSearch`, `bench/README.md` §Tier-2).
+  ISOLATION is structural and UNCHANGED: the `newIndex` factory builds one index PER
+  namespace, so an instance can never hold two tenants' vectors regardless of graph
+  internals; and because NSW is approximate, a recall miss is only ever a **cache miss**,
+  never a wrong/cross-tenant serve (the cosine threshold + serve verifier still gate
+  correctness). HONEST RESIDUALS (NOT bugs): recall on the project's REAL embeddings
+  (bag/MiniLM) at the 0.95 serve threshold is not yet measured end-to-end (synthetic
+  vectors only); NSW is **not order-independent**, so distributed instances that hydrate
+  vectors in different orders can have slightly different hit-rates (recall-only, never a
+  correctness/isolation issue); the single RWMutex serializes a rebuild against that
+  namespace's searches (write-path stall, documented; RWMutex already gives concurrent
+  reads otherwise).
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
   baseline** (`embed.NewBag`) — paraphrase matching is limited and semantic ships
   in `shadow`. Two real-embedder options exist behind the same `embed.Embedder`

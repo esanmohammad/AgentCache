@@ -278,6 +278,15 @@ type RouteCfg struct {
 	// memory/latency as a real embedder grows the corpus. Default 50000; 0 =
 	// unbounded. Read by routes.semantic only.
 	MaxVectors int `yaml:"max_vectors,omitempty"`
+	// Index selects the per-namespace vector-index backend (Tier-2). "" or "brute"
+	// (default) uses the exact O(n) brute-force cosine scan; "hnsw" (alias "nsw") uses
+	// the in-process single-layer Navigable Small World ANN index (store.NSW), whose
+	// search cost stays near-constant as a namespace's corpus grows — opt-in for large
+	// corpora. The ANN index is APPROXIMATE: a recall miss only yields a cache miss
+	// (never a wrong/cross-tenant serve), and it is built per-namespace exactly like
+	// brute, so tenant isolation is unchanged. MaxVectors applies to both. Read by
+	// routes.semantic only.
+	Index string `yaml:"index,omitempty"`
 	// ServeVerifier configures the second-stage content-aware serve gate (Tier-0
 	// #1): an LLM judge that, on a would-be live hit, decides whether the cached
 	// answer actually applies and VETOES (forwards) on a no — what lets the lane

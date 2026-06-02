@@ -192,7 +192,17 @@ routes:
     negation_guard: true # serve veto (default ON): never serve a polarity-inverted
     # candidate ("approve" vs "deny", "safe" vs "not safe"). Only turns a hit into a miss.
     max_vectors: 50000 # per-namespace vector cap (M22.8) with LRU eviction so a real
-    # embedder's corpus growth can't make the brute index a memory/latency DoS. 0 = unbounded.
+    # embedder's corpus growth can't make the index a memory/latency DoS. 0 = unbounded.
+    # index selects the per-namespace vector backend (Tier-2). Default "brute" = exact
+    # O(n) cosine scan (correct, simple, best for small corpora). "hnsw" = an in-process
+    # single-layer NSW ANN index whose search stays near-constant as the corpus grows —
+    # opt-in for large per-namespace corpora. The ANN index is APPROXIMATE: a recall miss
+    # only causes a cache MISS (never a wrong/cross-tenant serve), and it is built per
+    # namespace exactly like brute, so tenant isolation is unchanged. max_vectors applies
+    # to both. Trade-off: NSW is not order-independent, so distributed instances that
+    # hydrate vectors in different orders can have slightly different hit-rates (recall-
+    # only; correctness is unaffected). Leave as brute unless a namespace holds 10k+ vectors.
+    index: brute # brute | hnsw
     hybrid:
       bm25: true
       rrf: true

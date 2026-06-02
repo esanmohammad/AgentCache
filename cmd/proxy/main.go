@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -268,9 +269,24 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		log.Warn("embedder dim differs from config; using the embedder's", "embedder_dim", idxDim, "config_dim", cfg.Embedder.Dim)
 	}
 	// Per-namespace vector index, optionally capped with LRU eviction (M22.8) so a
-	// real embedder driving corpus growth can't make the brute index a memory/
-	// latency DoS. 0 = unbounded (default).
-	newIndex := func() store.VectorIndex { return store.NewBruteCapped(idxDim, cfg.Routes.Semantic.MaxVectors) }
+	// real embedder driving corpus growth can't make the index a memory/latency DoS.
+	// 0 = unbounded. The backend is selected by routes.semantic.index (Tier-2): the
+	// default exact brute-force scan, or the opt-in single-layer NSW ANN index whose
+	// search stays near-constant as the corpus grows. Both are built PER-NAMESPACE, so
+	// the choice never touches tenant isolation; NSW is approximate (a recall miss is a
+	// cache miss, never a wrong serve). An unrecognized value fails loudly at boot.
+	maxVec := cfg.Routes.Semantic.MaxVectors
+	var newIndex func() store.VectorIndex
+	switch strings.ToLower(strings.TrimSpace(cfg.Routes.Semantic.Index)) {
+	case "", "brute":
+		newIndex = func() store.VectorIndex { return store.NewBruteCapped(idxDim, maxVec) }
+	case "hnsw", "nsw":
+		log.Info("semantic vector index: single-layer NSW (ANN, approximate)", "max_vectors", maxVec)
+		newIndex = func() store.VectorIndex { return store.NewNSWCapped(idxDim, maxVec) }
+	default:
+		shutdown()
+		return nil, nil, nil, fmt.Errorf("routes.semantic.index: unknown value %q (want brute|hnsw)", cfg.Routes.Semantic.Index)
+	}
 	// embedderIdentity stamps the embedder kind+dim so a distributed peer running a
 	// different embedder refuses to hydrate incompatible vectors (M22.9).
 	embKind := "bag"

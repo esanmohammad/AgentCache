@@ -112,6 +112,33 @@ the `Runner` seam: point its upstream at the bench's fake-upstream URL and pass
 / `x-gptcache-hit` / `x-cache`). The default run is network-free and prints "not
 run" for the baseline.
 
+### Tier-2 ANN crossover — NSW vs brute-force search (2026-06-02)
+
+The opt-in `routes.semantic.index: hnsw` swaps the exact O(n) brute-force cosine scan
+for an in-process single-layer **NSW** ANN index (`store.NSW`). `internal/store`
+`BenchmarkVectorSearch` measures single-query Search latency at dim 384 across corpus
+sizes (run: `go test ./internal/store/ -run='^$' -bench=BenchmarkVectorSearch -benchmem`):
+
+| per-namespace corpus | brute | NSW | speedup |
+|---|---:|---:|---:|
+| 1,000 | 549 µs | 491 µs | 1.1× |
+| 5,000 | 2.71 ms | 914 µs | 3.0× |
+| 20,000 | 13.8 ms | 1.30 ms | 10.6× |
+| 100,000 | 57.4 ms | 1.57 ms | **36×** |
+
+Brute scales **linearly** (≈104× slower for 100× the data); NSW stays **near-constant**
+(≈3.2× for 100× the data) and at scale also allocates less per query (84 KB vs brute's
+3.2 MB, since brute builds a hit slice over the whole corpus). Crossover is at ≤1k
+vectors; the win is decisive by 5k. (Absolute µs are inflated by concurrent load during
+this run — the *scaling relationship* is the result.) NSW recall@k vs brute ground truth
+is asserted in `TestNSW_RecallVsBrute_*` (random recall@1 ≈ 0.97, clustered ≈ 1.0) and
+survives 25% in-graph tombstones at recall@10 ≈ 1.0 (`TestNSW_RecallSurvivesTombstones`).
+What this does **NOT** prove: recall on the project's REAL embeddings (bag/MiniLM) at the
+0.95 serve threshold is not yet measured end-to-end — and since NSW is approximate, a
+recall miss is only ever a cache miss, never a wrong serve (the cosine threshold + serve
+verifier still gate correctness). NSW is also not order-independent, so distributed
+instances with divergent hydration orders can have slightly different hit-rates.
+
 ## Live mode (real provider APIs)
 
 `cmd/livebench` runs the same proxy against **real** provider endpoints, so the
