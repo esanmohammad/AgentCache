@@ -43,10 +43,13 @@ const (
 // abstract question-equivalence — measured to be both more accurate on entity swaps
 // and more tolerant of genuine rewordings (a strict "same wording" framing
 // false-vetoes real paraphrases).
-const judgeSystem = "You validate a response cache. A user sent a NEW request, and a CACHED ANSWER " +
-	"from an earlier similar request is provided. Answer YES only if the cached answer correctly and " +
-	"completely answers the NEW request. If it would be wrong, incomplete, or about a different entity, " +
-	"place, person, number, or topic, answer NO. Reply with exactly one word: YES or NO."
+const judgeSystem = "You validate a response cache, and serving a WRONG answer is costly — so when in " +
+	"doubt, reject. A user sent a NEW request, and a CACHED ANSWER from an earlier, similar request is " +
+	"provided. The new request often looks similar but differs in a crucial detail — a different entity, " +
+	"place, person, number, field, metric, or sub-question. Answer YES only if you are CONFIDENT the cached " +
+	"answer is a correct AND complete answer to THIS new request, addressing its specific details. If the " +
+	"answer is wrong, incomplete, about a different specific, or you are at all unsure, answer NO. Reply " +
+	"with exactly one word: YES or NO."
 
 // LLMJudge is a ServeVerifier backed by an OpenAI-compatible chat endpoint. It is
 // immutable after construction and safe for concurrent use.

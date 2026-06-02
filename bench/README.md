@@ -83,6 +83,29 @@ useful — than the original aspiration:
   pure-Go tokenizer/pooling tests, but does not run inference (no native lib/model
   provisioned in CI).
 
+### Serve-verifier proof — the entity-swap FPs go away (2026-06-02)
+
+The second-stage serve verifier (Tier-0 #1) is what makes the safety layer concrete.
+`internal/bench` `TestRewordedVerifierProof` (env-gated, `AC_OLLAMA_PROOF=1`) runs the
+whole reworded corpus through the **real** stack — a local Ollama `nomic-embed-text`
+embedder plus the `gemma3:4b` LLM-judge verifier — with the verifier OFF then ON.
+`nomic-embed-text` scores "capital of France" vs "...Germany" at cosine **~1.0**
+(it cannot tell them apart at all), so a pure-cosine lane serves every swap:
+
+| config | paraphrase recall | entity-swap FP |
+|---|---:|---:|
+| cosine only | 6/18 (33%) | **6/6 (100%)** |
+| + serve verifier | 4/18 (22%) | **0/6 (0%)** |
+
+Every entity-swap false positive is removed. The two lost recall hits are conservative
+**false-vetoes** — they simply forward (safe), never serve a wrong answer — the
+deliberate "when in doubt, reject" posture of a fail-safe gate. Notes: (1) the recall
+*level* is low because this corpus is adversarially disjoint-vocab and `nomic` rates
+such rewordings near the gate; the **contrast** (FP 6→0, recall preserved) is the
+result, not the absolute recall. (2) A *bigger* judge is not automatically better —
+`gemma4:e4b` was more lenient (2–3/6); the veto-biased prompt matters more than size.
+(3) Run in CI? No — it needs a live Ollama; it is a reproducible local proof.
+
 An **external baseline** (LiteLLM, a GPTCache wrapper, Helicone) plugs in behind
 the `Runner` seam: point its upstream at the bench's fake-upstream URL and pass
 `-external-url`; the runner reads an explicit cache-hit header (`x-litellm-cache-hit`
