@@ -68,12 +68,14 @@ and tenant.
 | **Prefix** | native-cache assist | zero | Detects a stable prompt prefix per (tenant, caller); on confirmation it splices the provider's *own* prompt-cache marker into the outbound request — **real for Anthropic** (`cache_control`). OpenAI & Gemini IMPLICIT prefix-cache automatically upstream, so nothing is injected for them (a `prefix_confirmed ≫ prefix_injected` gap is expected). Gemini **EXPLICIT `cachedContent`** is built ([M23](./PLAN_V2.md)) — created off the hot path, tenant-isolated, fail-open, default-off/on-when-configured (`routes.prefix.gemini_explicit_cache`, billable). Never serves from cache; never affects the cache key ([M16](./PLAN_V2.md)). |
 | **Semantic** | Tier 3 | gated | Embedding + BM25 retrieval, RRF fusion, a feature reranker, and a **confidence gate** — serves a near-duplicate only above a calibrated similarity threshold.¹ |
 
-> ¹ The shipped embedder is a dependency-free **lexical baseline** (feature
-> hashing — captures token overlap, not meaning), so today the semantic lane is
-> closest to a paraphrase-tolerant *near-exact* matcher and defaults to `shadow`
-> (it observes, it doesn't serve). A real sentence embedder drops in behind the
-> same interface — that's [PLAN_V2 M14](./PLAN_V2.md), the work that makes
-> "semantic" mean meaning. Of the four rows, **Tool** and **Semantic** are the
+> ¹ The **default** embedder is a dependency-free **lexical baseline** (feature
+> hashing — captures token overlap, not meaning), so out of the box the semantic
+> lane is closest to a paraphrase-tolerant *near-exact* matcher and defaults to
+> `shadow` (it observes, it doesn't serve). A real sentence embedder drops in
+> behind the same interface — either `provider: onnx` (all-MiniLM-L6-v2, a
+> `-tags onnx` rebuild) or **`provider: remote`**, a pure-Go HTTP backend that
+> calls any OpenAI-compatible `/v1/embeddings` endpoint (OpenAI, or a local
+> **Ollama**/vLLM server) with config alone. Of the four rows, **Tool** and **Semantic** are the
 > two that classify-and-serve; **Coalesce** is an in-flight wrapper and **Prefix**
 > is an assist lane (it injects a native-cache hint upstream but never serves a
 > cached response itself).

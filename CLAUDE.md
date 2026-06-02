@@ -223,8 +223,13 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
 **Known roadmap gaps (what the docs must NOT overstate):**
 - The DEFAULT build's semantic embedder is still the **lexical bag-of-words
   baseline** (`embed.NewBag`) — paraphrase matching is limited and semantic ships
-  in `shadow`. A real model (ONNX MiniLM) is selectable via `embedder.provider:
-  onnx`. The tagged backend (`internal/embed/onnx*.go`) **compiles** with no native
+  in `shadow`. Two real-embedder options exist behind the same `embed.Embedder`
+  seam: **`embedder.provider: remote`** (`internal/embed/remote.go`, M14) — a
+  **pure-Go** client for any OpenAI-compatible `/v1/embeddings` endpoint (OpenAI,
+  or a local Ollama/vLLM/TEI server), so the DEFAULT build can run a real embedder
+  with config alone (on-when-configured: billable + network; key from `api_key_env`,
+  never logged; always L2-normalizes; `dim` must match the model; fail-open at the
+  handler) — and `embedder.provider: onnx`. The tagged backend (`internal/embed/onnx*.go`) **compiles** with no native
   lib (`onnxruntime_go` dlopen-loads at runtime), so `go build -tags onnx ./...` is
   a BLOCKING CI gate and the pure-Go core (WordPiece tokenizer + masked-mean-pool)
   is unit-tested under the tag. Only actual model INFERENCE needs cgo + a

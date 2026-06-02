@@ -110,13 +110,30 @@ embedder:
   # provider: bag (default) is the dependency-free lexical baseline (token
   # overlap, NOT meaning). provider: onnx runs real all-MiniLM-L6-v2 but requires
   # building with -tags onnx (cgo + onnxruntime shared lib + the model at `path`).
-  provider: bag # bag | onnx
-  model: all-MiniLM-L6-v2 # advisory; used by the onnx backend, ignored by bag
+  # provider: remote calls an OpenAI-compatible /v1/embeddings endpoint over HTTP
+  # (pure-Go, no rebuild) — billable + network-bound, so it is on-when-configured.
+  provider: bag # bag | onnx | remote
+  model: all-MiniLM-L6-v2 # advisory for bag/onnx; sent as the request "model" for remote
   path: ./models/minilm.onnx # model file for the onnx backend
   dim: 384
   # Refuse-by-default safety: running semantic LIVE on the bag baseline is unsafe
   # (paraphrases miss; a one-token negation can false-hit). Set true to override.
+  # (Not needed for onnx/remote — they are real semantic embedders.)
   allow_bag_live: false
+  # --- provider: remote settings (ignored otherwise) ---
+  # endpoint must be the OpenAI-compatible /v1/embeddings URL, and `dim` MUST equal
+  # the model's true output size (a mismatch fails loud per-call). api_key_env names
+  # the env var holding the key (never the key itself); leave empty for a keyless
+  # local server. The remote backend always L2-normalizes (the index needs unit norm).
+  #
+  # OpenAI:  provider: remote, endpoint: https://api.openai.com/v1/embeddings,
+  #          model: text-embedding-3-small, dim: 1536, api_key_env: OPENAI_API_KEY
+  # Ollama:  provider: remote, endpoint: http://localhost:11434/v1/embeddings,
+  #          model: nomic-embed-text, dim: 768   (mxbai-embed-large: 1024; all-minilm: 384) — no key
+  # vLLM / text-embeddings-inference: same shape; point endpoint at the server.
+  endpoint: "" # e.g. http://localhost:11434/v1/embeddings
+  api_key_env: "" # e.g. OPENAI_API_KEY; empty => no Authorization header
+  timeout: 10s
 
 cost:
   prices_path: ./model_prices.json

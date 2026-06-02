@@ -18,6 +18,13 @@ func Warnings(cfg Config, embedderName string) []string {
 		w = append(w, fmt.Sprintf(
 			"embedder.model=%q is advisory only; the bag baseline ignores it", cfg.Embedder.Model))
 	}
+	// The remote backend (M14) is the only one that calls embedder.endpoint; if it is
+	// set under any other embedder it is silently ignored, which is worth surfacing.
+	if cfg.Embedder.Endpoint != "" && embedderName != string(EmbedderRemote) {
+		w = append(w, fmt.Sprintf(
+			"embedder.endpoint=%q is set but the active embedder is %q, not %q; the endpoint is ignored",
+			cfg.Embedder.Endpoint, embedderName, EmbedderRemote))
+	}
 	if cfg.Cost.PricesPath == "" && cfg.Cost.Refresh.D() > 0 {
 		w = append(w, "cost.refresh is set but cost.prices_path is empty; there is nothing to refresh")
 	}

@@ -163,3 +163,45 @@ separate **entity-swap near-duplicates**: "What is the capital of Germany?" scor
 threshold gives recall without serving those FPs — which is the whole point of the
 shadow sampler + threshold learner + drift auto-demote. Prove the live match-rate in
 shadow per route before promoting, and keep drift demote armed.
+
+---
+
+## 7. Remote embedder backend (`provider: remote`, on-when-configured)
+
+A pure-Go alternative to the `-tags onnx` rebuild: it calls an **OpenAI-compatible
+`POST /v1/embeddings`** endpoint over HTTP, so a real sentence embedder drops in
+with config alone (no cgo, no model file). It is **billable and makes a network
+call per embed**, so it is never the default.
+
+Set `embedder.provider: remote` plus:
+- **`endpoint`** — the `/v1/embeddings` URL (required).
+- **`dim`** — the model's exact output dimensionality (required). A per-call size
+  mismatch fails loud rather than silently feeding the vector index wrong-length
+  vectors. (OpenAI `text-embedding-3-small` = 1536; Ollama `nomic-embed-text` = 768,
+  `mxbai-embed-large` = 1024, `all-minilm` = 384.)
+- **`api_key_env`** — the env var holding the API key. The key is read once at boot,
+  **never logged and never placed in an error** (it only rides the `Authorization`
+  header). Leave empty for a keyless local server. If set but the variable is empty,
+  boot **fails loud** (so you don't silently 401 every embed).
+- **`timeout`** — per-embed HTTP timeout (default 10s).
+
+Works with any service speaking that wire:
+- **OpenAI**: `endpoint: https://api.openai.com/v1/embeddings`, `model:
+  text-embedding-3-small`, `dim: 1536`, `api_key_env: OPENAI_API_KEY`.
+- **Ollama** (local, free, private): run `ollama pull nomic-embed-text`, then
+  `endpoint: http://localhost:11434/v1/embeddings`, `model: nomic-embed-text`,
+  `dim: 768`, no `api_key_env`. Ollama serves the OpenAI-compatible route, so no
+  special handling is needed.
+- **vLLM / Hugging Face text-embeddings-inference**: same shape; point `endpoint` at
+  the server.
+
+`remote` is a **real** semantic embedder (it bypasses the bag-live veto), so the
+semantic lane *can* be promoted to live with it — but the §6 rule still holds: the
+entity-swap residual is the embedder's, not the cache's, so prove the route in
+shadow first. **Fail-open:** a network/timeout/non-200 error degrades the lane to
+forwarding (a Lookup error is a miss; a Store error is logged and the response is
+still returned) — it never 5xxs the client or serves a stale answer. **Drift on a
+silent server-side model swap:** if the endpoint's model changes mid-run, stored
+vectors and new query vectors land in different spaces (degraded recall, never an
+isolation breach — keys are body hashes, independent of the embedding); a TTL cycle
+refreshes the corpus, or purge the namespace to force it.

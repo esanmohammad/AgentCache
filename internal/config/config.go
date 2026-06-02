@@ -194,10 +194,16 @@ type Redis struct {
 	TLS      bool   `yaml:"tls,omitempty"`
 }
 
+// EmbedderRemote is the provider value selecting the OpenAI-compatible HTTP
+// embeddings backend (internal/embed/remote.go).
+const EmbedderRemote = "remote"
+
 type Embedder struct {
 	// Provider selects the backend: "bag" (default, dependency-free lexical
-	// baseline — captures token overlap, NOT meaning) or "onnx" (real MiniLM,
-	// requires building with -tags onnx). An unknown provider fails at boot.
+	// baseline — captures token overlap, NOT meaning), "onnx" (real MiniLM,
+	// requires building with -tags onnx), or "remote" (an OpenAI-compatible
+	// /v1/embeddings HTTP backend — pure-Go, on-when-configured, billable). An
+	// unknown provider fails at boot.
 	Provider string `yaml:"provider,omitempty"`
 	Model    string `yaml:"model"`
 	Path     string `yaml:"path"`
@@ -206,7 +212,12 @@ type Embedder struct {
 	// bag baseline. Otherwise a live semantic default is demoted to shadow at boot
 	// (paraphrases miss and lexical negations can false-hit on the baseline).
 	AllowBagLive bool `yaml:"allow_bag_live,omitempty"`
-	// Reserved for a future remote embedder backend (not implemented yet).
+	// Remote backend (provider: remote) settings. Endpoint is the OpenAI-compatible
+	// /v1/embeddings URL (e.g. OpenAI, or a local Ollama/vLLM/TEI server) and Dim
+	// must match the model's output size. APIKeyEnv names the env var holding the key
+	// (never the key itself; empty => no auth header, for a local server). Timeout
+	// bounds each embed (default 10s). Normalize is advisory — remote always
+	// L2-normalizes (the vector index requires unit vectors).
 	Endpoint  string   `yaml:"endpoint,omitempty"`
 	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
 	Timeout   Duration `yaml:"timeout,omitempty"`

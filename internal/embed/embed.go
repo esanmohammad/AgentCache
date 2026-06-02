@@ -8,9 +8,12 @@
 //   - "onnx": ONNX all-MiniLM-L6-v2, compiled only under -tags onnx (cgo +
 //     onnxruntime shared lib + a model file). The non-tagged build returns a loud
 //     error if onnx is selected, so a misconfiguration never silently degrades.
+//   - "remote": an OpenAI-compatible POST /v1/embeddings HTTP backend (remote.go).
+//     Pure-Go (net/http, no new dependency), so it works in the default build; it
+//     is billable + network-bound, hence on-when-configured (never the default).
 //
 // Per the single-static-binary rule, the default `go build ./...` stays pure-Go
-// and dependency-free; ONNX is an opt-in rebuild.
+// and dependency-free; ONNX is an opt-in rebuild, and "remote" needs only config.
 package embed
 
 import (
@@ -36,8 +39,9 @@ type Embedder interface {
 type Kind string
 
 const (
-	KindBag  Kind = "bag"  // dependency-free feature-hashing baseline (lexical, not semantic)
-	KindONNX Kind = "onnx" // ONNX MiniLM, built only with -tags onnx
+	KindBag    Kind = "bag"    // dependency-free feature-hashing baseline (lexical, not semantic)
+	KindONNX   Kind = "onnx"   // ONNX MiniLM, built only with -tags onnx
+	KindRemote Kind = "remote" // OpenAI-compatible /v1/embeddings HTTP backend (pure-Go, on-when-configured)
 )
 
 // Described is an optional capability: it reports an embedder's backend Kind so
@@ -49,14 +53,14 @@ type Described interface {
 
 // Config selects and parameterises an embedder backend.
 type Config struct {
-	Provider  Kind          // "" or "bag" => baseline; "onnx" => MiniLM (needs -tags onnx)
-	Model     string        // advisory model id (e.g. all-MiniLM-L6-v2); used by the onnx backend
+	Provider  Kind          // "" or "bag" => baseline; "onnx" => MiniLM (needs -tags onnx); "remote" => HTTP backend
+	Model     string        // model id; advisory for bag/onnx, sent as the request "model" by the remote backend
 	Path      string        // path to the model file (onnx backend)
-	Dim       int           // embedding dimensionality (bag); the onnx backend reports its true Dim()
-	Endpoint  string        // reserved for a future remote backend
-	APIKeyEnv string        // reserved: env var holding a remote backend key (never the key itself)
-	Timeout   time.Duration // reserved: per-embed timeout for a remote backend
-	Normalize bool          // reserved: L2-normalize backend output
+	Dim       int           // embedding dimensionality (bag default); onnx reports its true Dim(); REQUIRED for remote
+	Endpoint  string        // remote backend: OpenAI-compatible /v1/embeddings URL (required for remote)
+	APIKeyEnv string        // remote backend: env var holding the API key (never the key itself); empty => no auth header
+	Timeout   time.Duration // remote backend: per-embed HTTP timeout (default 10s)
+	Normalize bool          // advisory: the remote backend always L2-normalizes (the index requires unit vectors)
 }
 
 // New constructs the configured embedder backend. It NEVER silently falls back
@@ -69,8 +73,10 @@ func New(c Config) (Embedder, error) {
 		return NewBag(c.Dim), nil
 	case KindONNX:
 		return newONNX(c) // build-tag dispatched: real under -tags onnx, loud error otherwise
+	case KindRemote:
+		return newRemote(c) // pure-Go HTTP embeddings backend (on-when-configured)
 	default:
-		return nil, fmt.Errorf("embed: unknown provider %q (want bag|onnx)", c.Provider)
+		return nil, fmt.Errorf("embed: unknown provider %q (want bag|onnx|remote)", c.Provider)
 	}
 }
 
