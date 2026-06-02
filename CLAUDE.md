@@ -66,7 +66,8 @@ internal/cache/              Path/Mode contracts + Modes registry
   cache/{coalesce,tool,prefix,semantic}/   the lanes
   cache/{jcs,keying}/        canonicalization + hashing
 internal/store/              KV (ristretto/bbolt/redis) + VectorIndex + distributed
-internal/embed/              Embedder + feature-hashing baseline
+internal/embed/              Embedder: bag baseline + onnx + remote HTTP backends
+internal/verify/             second-stage LLM-judge serve verifier (Tier-0 #1)
 internal/shadow/             learning/safety: logger, threshold, adaptive_ttl,
                              drift, compare, pattern4/5/6, engine
 internal/auth/               passthrough + proxy-key auth, KeyStore, quota
@@ -244,7 +245,13 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
   reason semantic ships in `shadow` behind the threshold learner + drift demote, not a
   fixed cosine floor (see `bench/README.md` §"Measured ONNX run"). `ORT_DYLIB_PATH`
   points at the bundled `onnxruntime_go` dylib; the model + `vocab.txt` live under
-  `internal/bench/models/` (gitignored).
+  `internal/bench/models/` (gitignored). The entity-swap residual is now addressable by
+  the **second-stage serve verifier** (`routes.semantic.serve_verifier`,
+  `internal/verify`, default off): an LLM judge (`semantic.ServeVerifier` seam,
+  `SetServeVerifier`) reads the new request + the cached ANSWER on a would-be live hit
+  and VETOES (forwards) if it doesn't apply — verified against real Ollama to veto the
+  France/Germany + email/phone swaps while serving genuine rewords. Veto-only (prevents
+  an FP, never causes one); serve-path only (not shadow); fail-toward-forwarding.
 - The **prefix lane is an assist lane, wired (M16)**: the detector is wired into the
   non-stream path (`handler.SetPrefixDetector`), and on a confirmed prefix the
   Anthropic adapter splices a real `cache_control` breakpoint into the **outbound

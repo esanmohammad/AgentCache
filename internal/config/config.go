@@ -278,6 +278,26 @@ type RouteCfg struct {
 	// memory/latency as a real embedder grows the corpus. Default 50000; 0 =
 	// unbounded. Read by routes.semantic only.
 	MaxVectors int `yaml:"max_vectors,omitempty"`
+	// ServeVerifier configures the second-stage content-aware serve gate (Tier-0
+	// #1): an LLM judge that, on a would-be live hit, decides whether the cached
+	// answer actually applies and VETOES (forwards) on a no — what lets the lane
+	// serve live safely despite cosine being unable to separate entity swaps.
+	// Default off. Read by routes.semantic only.
+	ServeVerifier ServeVerifier `yaml:"serve_verifier,omitempty"`
+}
+
+// ServeVerifier configures the semantic lane's second-stage LLM-judge veto. It
+// calls an OpenAI-compatible /v1/chat/completions endpoint (a local Ollama/vLLM
+// server or a cloud model). Billable + adds latency to a hit, so it is default-off /
+// on-when-configured. The key (api_key_env) is never logged; the verifier fails
+// toward forwarding (a judge error/timeout vetoes the serve, never 5xxs or serves
+// stale).
+type ServeVerifier struct {
+	Enabled   bool     `yaml:"enabled"`
+	Endpoint  string   `yaml:"endpoint,omitempty"`    // OpenAI-compatible /v1/chat/completions URL
+	Model     string   `yaml:"model,omitempty"`       // judge model (a small instruct model is enough, e.g. gemma3:4b)
+	APIKeyEnv string   `yaml:"api_key_env,omitempty"` // env var holding the key; empty => no auth (local server)
+	Timeout   Duration `yaml:"timeout,omitempty"`     // per-verdict timeout (default 5s)
 }
 
 type Hybrid struct {

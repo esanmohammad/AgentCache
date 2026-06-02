@@ -91,6 +91,14 @@ and tenant.
   budget (opt-in `learning.adaptive_ttl`); and **drift auto-demote** reverts a
   live route to shadow the instant its match-rate slips — the cache fails *toward
   forwarding*, never toward wrong answers.
+- **Second-stage serve verifier** (opt-in). Embedding cosine can't separate
+  *entity-swap* near-duplicates — "capital of **Germany**?" scores higher against a
+  cached "...**France**?" than a genuine reword does. Enable
+  `routes.semantic.serve_verifier` and a content-aware **LLM judge** (any
+  OpenAI-compatible endpoint — a local **Ollama** works) gates each live hit: it
+  reads the new request and the cached *answer* and **vetoes** (forwards) if the
+  answer doesn't truly apply. It can only turn a hit into a miss, so it *prevents*
+  false positives, never causes them — the gate that lets semantic serve live safely.
 - **Tenant isolation is structural.** No request can ever be served another
   tenant's response. Keys are length-prefixed and salted by `(tenant, provider,
   model)`; each semantic namespace has its own index. A proxy key is never

@@ -40,6 +40,7 @@ import (
 	"agentcache/internal/redact"
 	"agentcache/internal/shadow"
 	"agentcache/internal/store"
+	"agentcache/internal/verify"
 )
 
 func main() {
@@ -326,6 +327,24 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	if cfg.Routes.Semantic.NegationGuard {
 		if sp, ok := semanticPath.(*semantic.Path); ok {
 			sp.SetNegationGuard(true)
+		}
+	}
+	// Optional second-stage LLM-judge serve verifier (Tier-0 #1, default off): a
+	// content-aware gate that lets the lane serve live safely despite cosine being
+	// unable to separate entity-swap near-duplicates. On-when-configured (billable +
+	// adds hit latency); the judge credential is read from api_key_env, never logged.
+	if cfg.Routes.Semantic.ServeVerifier.Enabled {
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			sv := cfg.Routes.Semantic.ServeVerifier
+			judge, jerr := verify.New(verify.Config{
+				Endpoint: sv.Endpoint, Model: sv.Model, APIKeyEnv: sv.APIKeyEnv, Timeout: sv.Timeout.D(),
+			})
+			if jerr != nil {
+				shutdown()
+				return nil, nil, nil, fmt.Errorf("init serve verifier: %w", jerr)
+			}
+			sp.SetServeVerifier(judge)
+			log.Info("semantic serve verifier enabled", "endpoint", sv.Endpoint, "model", sv.Model)
 		}
 	}
 

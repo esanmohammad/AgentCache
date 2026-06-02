@@ -87,6 +87,15 @@ type Path struct {
 	// never affects LookupScored (shadow). Read-only after wiring.
 	negationGuard bool
 
+	// serveVerifier, when set, is a second-stage content-aware gate (PLAN_V2 Tier-0
+	// #1): on a would-be live hit that cleared the cosine threshold it judges whether
+	// the cached answer actually applies, and VETOES (forwards) on a no/error. It is
+	// what lets the lane serve live SAFELY despite cosine being unable to separate
+	// entity-swap near-duplicates. Serve-path only (never affects LookupScored /
+	// shadow, so shadow keeps measuring raw cosine and the judge cost is bounded to
+	// live hits). Read-only after wiring.
+	serveVerifier ServeVerifier
+
 	// refuseLiveServe, when true, makes Lookup NEVER serve a hit regardless of the
 	// route mode — the serve-TIME enforcement of the bag-baseline safety invariant
 	// (M22.6). Set when the embedder is the lexical bag baseline and allow_bag_live
@@ -153,6 +162,11 @@ func (p *Path) SetTTLController(c cache.TTLController) { p.ttlCtl = c }
 // SetNegationGuard enables the default-off negation/antonym serve veto (M14). It
 // only ever turns a hit into a miss (fail toward forwarding). Wiring-time only.
 func (p *Path) SetNegationGuard(on bool) { p.negationGuard = on }
+
+// SetServeVerifier installs the second-stage serve verifier (PLAN_V2 Tier-0 #1). It
+// only ever turns a live hit into a miss (fail toward forwarding), so it can prevent
+// a false positive but never cause one. Wiring-time only (read-only afterwards).
+func (p *Path) SetServeVerifier(v ServeVerifier) { p.serveVerifier = v }
 
 // SetRefuseLiveServe enforces the bag-baseline serve veto (M22.6): when on, Lookup
 // returns a miss for every request, so the semantic lane can be promoted to live in
@@ -242,6 +256,18 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 	// only — never turns a miss into a hit. Candidate tokens exist in hybrid mode.
 	if p.negationGuard {
 		if negationMismatch(embed.Tokenize(queryText(req)), p.candidateTokens(c, id)) {
+			return nil, false, nil
+		}
+	}
+	// Second-stage content-aware veto (PLAN_V2 Tier-0 #1): the cosine gate cannot
+	// separate entity-swap near-duplicates, so a content-aware judge decides whether
+	// the cached answer actually applies. Veto (forward) on a no OR any error — fail
+	// toward forwarding, so the verifier can only prevent a false positive, never
+	// cause one. It runs only here (live serve), never in LookupScored (shadow), so
+	// shadow keeps observing raw cosine and the judge cost is bounded to live hits.
+	if p.serveVerifier != nil {
+		serve, verr := p.serveVerifier.Verify(ctx, queryText(req), answerText(resp))
+		if verr != nil || !serve {
 			return nil, false, nil
 		}
 	}

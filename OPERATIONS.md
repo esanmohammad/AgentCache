@@ -205,3 +205,52 @@ silent server-side model swap:** if the endpoint's model changes mid-run, stored
 vectors and new query vectors land in different spaces (degraded recall, never an
 isolation breach — keys are body hashes, independent of the embedding); a TTL cycle
 refreshes the corpus, or purge the namespace to force it.
+
+---
+
+## 8. Second-stage serve verifier (`routes.semantic.serve_verifier`, default off)
+
+The measured ONNX run (§6) proved cosine **cannot** separate entity-swap
+near-duplicates: "capital of Germany?" scores a *higher* cosine against a cached
+"...France?" than a genuine reword does, so a cosine-gated lane cannot serve live
+without false positives. The serve verifier is the fix — and it is what makes the
+semantic lane **safe to promote to live**.
+
+On a would-be **live** hit that already cleared the cosine threshold, an LLM judge
+reads the NEW request and the CACHED ANSWER and decides whether that answer actually
+applies. It is a **veto**: a "no", an unparseable verdict, or any error turns the hit
+into a **miss** (the request forwards). Because it can only ever forward, it can
+**prevent** a false positive but never **cause** one — fail-toward-forwarding holds
+even if the judge is wrong or down. It runs only on live serves (never in shadow), so
+shadow keeps measuring raw cosine and the judge cost is bounded to hits.
+
+Enabling it does **not** by itself make the lane serve: the route is still whatever
+mode you set (shadow by default), and the bag-baseline serve veto still refuses live
+serving on the lexical embedder. The verifier makes a live serve *safe* once you
+promote — it is not a promotion. Use a real embedder (`onnx`/`remote`), shadow-prove
+the route (§6), then flip it to live with the verifier on.
+
+Enable with `routes.semantic.serve_verifier.enabled: true` plus:
+- **`endpoint`** — an OpenAI-compatible `/v1/chat/completions` URL.
+- **`model`** — a small instruct model is enough; a stronger model improves *recall*
+  (it never affects safety — a weaker judge just vetoes more genuine paraphrases,
+  which only forwards). Reasoning models work (the `<think>…</think>` preamble is
+  stripped) but are slower; prefer a non-reasoning model for low latency.
+- **`api_key_env`** — env var with the key (never logged; only on the Authorization
+  header; redirects refused). Empty for a local server.
+- **`timeout`** — per-verdict timeout (default 5s); on timeout the serve is vetoed.
+
+**Local Ollama recipe** (free, private, no key): `ollama pull gemma3:4b`, then
+`endpoint: http://localhost:11434/v1/chat/completions`, `model: gemma3:4b`. Verified
+against real Ollama: it vetoes the France/Germany and email/phone entity swaps while
+serving genuine disjoint-vocab rewordings (`internal/verify` `TestLLMJudgeOllamaReal`,
+run with `AC_OLLAMA_VERIFY=1`).
+
+**The tradeoff — read this before enabling.** The verifier adds **one LLM call per
+served hit**, so a hit is no longer microseconds; it is judge latency (~0.1–2s
+depending on model/host). That is still far cheaper than the full upstream generation
+it replaces (a small/local judge vs. a large remote model) and spends **zero**
+generation tokens — but it does erode the raw latency win, and a cloud judge is
+billable per hit. The reason to pay it is correctness: it is the only thing that lets
+the high-value semantic lane serve live without the entity-swap FP class. Pair it with
+shadow-proving (§6) and keep drift demote armed.

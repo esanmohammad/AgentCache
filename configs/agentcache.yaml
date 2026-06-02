@@ -197,6 +197,22 @@ routes:
       bm25: true
       rrf: true
       reranker: feature
+    # Second-stage SERVE VERIFIER (Tier-0 #1, default off): a content-aware LLM judge
+    # that runs on a would-be LIVE hit (after the cosine gate) and decides whether the
+    # cached ANSWER actually applies to the new request — VETOING (forwarding) on a no.
+    # This is what lets the lane serve live SAFELY: cosine alone cannot separate
+    # entity-swap near-duplicates ("capital of Germany" scores >= a genuine reword of
+    # "...France"), but the judge catches them. It can only turn a hit into a miss, so
+    # it never causes a false positive — only prevents one. Billable + adds latency to
+    # a served hit (one small/local LLM call), so on-when-configured. Calls an
+    # OpenAI-compatible /v1/chat/completions endpoint; api_key_env is never logged; a
+    # judge error/timeout vetoes (fail toward forwarding). Local Ollama recipe shown.
+    serve_verifier:
+      enabled: false
+      endpoint: http://localhost:11434/v1/chat/completions # OpenAI: https://api.openai.com/v1/chat/completions
+      model: gemma3:4b # a small instruct model is enough; a stronger model improves recall
+      api_key_env: "" # e.g. OPENAI_API_KEY for a cloud judge; empty => local, no auth
+      timeout: 5s
 
 # Cacheability gate (M15): never CACHE a response that is unsafe to replay for a
 # full TTL — it is forwarded to the client uncached instead. Defaults all on
