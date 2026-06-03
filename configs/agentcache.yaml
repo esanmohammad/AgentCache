@@ -262,6 +262,22 @@ learning:
   # (billable); these cap how much that costs. 0 = unlimited (today's behavior).
   sample_route_per_min: 0 # max samples/min per route (soft per-route rate)
   sample_usd_per_min: 0 # global estimated USD/min budget for sampling (soft)
+  # AUTO-PROMOTION (the symmetric half of drift demote) — default OFF. When on, a
+  # SHADOW route whose production false-positive signal (the shadow match-rate: does
+  # the cached answer match a fresh upstream regeneration?) proves it is safe to serve
+  # is automatically flipped shadow->live. Flipping a route to live serving is the
+  # highest-consequence automated action, so it is strictly opt-in.
+  #   - Promotes only when EVERY well-observed model under a (provider,model,tenant)
+  #     route clears promote_bar, has a learned threshold, can be served live (NEVER the
+  #     bag baseline), and can be re-checked once live — so only DETERMINISTIC routes
+  #     (tool-selection, structured/low-temp) ever promote; free-form chat never does.
+  #   - promote_bar MUST exceed drift_bar (the dead-band that prevents live<->shadow
+  #     flapping) and live_sample_rate must be > 0, or promotion stays disabled.
+  #   - An auto-demote is a STICKY safety trip: an auto-demoted route never auto-re-
+  #     promotes until a human re-promotes it (which re-arms detection).
+  enable_promotion: false
+  promote_bar: 0.99 # shadow match-rate at/above which a route may promote (> drift_bar)
+  min_promote_support: 100 # min shadow samples per model before promotion is trusted
 
 auth:
   mode: passthrough # or proxy_keys

@@ -164,6 +164,37 @@ threshold gives recall without serving those FPs — which is the whole point of
 shadow sampler + threshold learner + drift auto-demote. Prove the live match-rate in
 shadow per route before promoting, and keep drift demote armed.
 
+### 6b. Automatic promotion (`learning.enable_promotion`, default off)
+
+Step 3 above can be automated: set `learning.enable_promotion: true` and the
+controller flips a shadow route to **live** by itself once it has earned it — the
+symmetric half of drift auto-demote, and the highest-consequence automated action in
+the system (a wrong promotion serves a stale/wrong answer), so it is **strictly
+opt-in**. The promotion gate is deliberately conservative:
+
+- Promotes a `(provider, model, tenant)` route only when **every** well-observed
+  model under it (≥ `min_promote_support` shadow samples, default 100) has a shadow
+  match-rate ≥ `promote_bar` (default 0.99) **and** a learned threshold **and** is
+  safe to serve live **and** can be re-checked once live. A single well-observed model
+  below the bar disqualifies the whole route (cache modes have no per-model axis, so
+  promoting would serve the bad sibling too). Under-observed models are ignored and
+  caught by drift after they start serving.
+- Because the signal is the whitespace-tolerant **exact-text** match-rate, only
+  **deterministic** routes (tool-selection, structured/low-temp outputs) ever reach
+  0.99 — free-form chat never auto-promotes, by design.
+- **Never** promotes on the bag baseline (the promotability guard consults the lane's
+  own `CanServeLive`), and never enables at all unless `promote_bar > drift_bar` (the
+  anti-flap dead-band) and `live_sample_rate > 0` (so a promoted route can be watched).
+- **No flapping:** an auto-demote is a *sticky* safety trip — an auto-demoted route
+  **never auto-re-promotes**; a human must re-promote it (dashboard/config), which
+  re-arms detection.
+- Audited: every auto-promotion emits a `mode_change` audit event (actor
+  `promotion-controller`, shadow→live) and a loud log line; demotions are likewise
+  attributed to `drift-detector`. Watch both alongside `fp_rate`.
+
+Leave it off unless you are running a real embedder and want hands-off operation;
+manual promotion (§6) gives you a human in the loop.
+
 ---
 
 ## 7. Remote embedder backend (`provider: remote`, on-when-configured)

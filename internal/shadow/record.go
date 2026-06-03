@@ -29,13 +29,32 @@ type Route struct {
 	Tenant   string
 }
 
+// Source distinguishes WHERE a sample came from, so the promotion controller can
+// read a clean signal across a mode transition. A shadow-mode miss (RecordDivergence)
+// observes what the lane WOULD have served without serving — the pre-serve proxy that
+// gates a shadow→live PROMOTION. A live re-check (ObserveLiveSample) observes what a
+// served hit actually was vs a fresh upstream — the signal that DEMOTES a drifting live
+// route. A route's rolling window can hold both kinds across a transition, so promotion
+// reads SrcShadow specifically and a leftover live sample never inflates the promote rate.
+//
+// SrcShadow is the zero value, so any Sample/Record built without setting Source counts
+// as a shadow observation — the conservative default (it can only gate promotion, never
+// serving).
+type Source uint8
+
+const (
+	SrcShadow Source = iota // a shadow-mode "would it have matched?" observation
+	SrcLive                 // a re-check of a served live hit (drift sample)
+)
+
 // Sample is one labelled retrieval outcome: the lane's retrieval Similarity for
-// the candidate it would have served, and whether that cached candidate Matched
-// the real upstream response. These feed both the threshold learner and the
-// drift detector.
+// the candidate it would have served, whether that cached candidate Matched the
+// real upstream response, and which Source produced it. These feed the threshold
+// learner, the drift detector, and the promotion controller.
 type Sample struct {
 	Similarity float64
 	Match      bool
+	Source     Source
 }
 
 // Record is a full divergence-log entry (PLAN.md §10).
@@ -45,12 +64,15 @@ type Record struct {
 	ReqHash      string
 	Similarity   float64
 	Match        bool
+	Source       Source
 	LatencyDelta time.Duration
 }
 
-// Sample projects a Record onto the (similarity, match) pair the learner and
-// drift detector consume.
-func (r Record) Sample() Sample { return Sample{Similarity: r.Similarity, Match: r.Match} }
+// Sample projects a Record onto the (similarity, match, source) triple the learner,
+// drift detector and promotion controller consume.
+func (r Record) Sample() Sample {
+	return Sample{Similarity: r.Similarity, Match: r.Match, Source: r.Source}
+}
 
 // Comparator decides whether a cached response is equivalent to a real upstream
 // response for divergence accounting. Implementations must ignore non-semantic

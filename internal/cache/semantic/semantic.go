@@ -176,6 +176,14 @@ func (p *Path) SetServeVerifier(v ServeVerifier) { p.serveVerifier = v }
 // still observes. Wiring-time only.
 func (p *Path) SetRefuseLiveServe(on bool) { p.refuseLiveServe = on }
 
+// CanServeLive reports whether the lane would actually serve a live hit — false when
+// the bag-baseline serve veto (SetRefuseLiveServe) is on, so the lane refuses every
+// live serve regardless of mode. The auto-promotion controller consults it as the
+// authoritative promotability guard: it must never flip a route to live that this same
+// lane would then refuse to serve. It reads the wiring-time flag, so it is the SAME
+// authority the serve path (Lookup) enforces, not a parallel copy.
+func (p *Path) CanServeLive() bool { return !p.refuseLiveServe }
+
 // effectiveTTL returns the per-route TTL for req, falling back to the static
 // configured TTL when no controller is wired (the default).
 func (p *Path) effectiveTTL(req *provider.CanonicalRequest) time.Duration {

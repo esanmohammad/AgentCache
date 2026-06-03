@@ -379,6 +379,23 @@ type Learning struct {
 	// sample's actual spend is known). See shadow.samplingGovernor (M20).
 	SampleRoutePerMin int     `yaml:"sample_route_per_min"`
 	SampleUSDPerMin   float64 `yaml:"sample_usd_per_min"`
+	// EnablePromotion turns on shadow→live AUTO-PROMOTION (the symmetric half of
+	// drift demote): a shadow route whose production false-positive signal proves it
+	// is safe to serve is automatically flipped to live. Default OFF — promoting a
+	// route to live serving is the highest-consequence automated action, so it is
+	// strictly opt-in. Requires LiveSampleRate>0 (a route that cannot be re-checked
+	// must not be auto-promoted) and PromoteBar>DriftBar (the anti-flap dead-band),
+	// or it stays disabled.
+	EnablePromotion bool `yaml:"enable_promotion"`
+	// PromoteBar is the SrcShadow match-rate a route must reach to be auto-promoted.
+	// It MUST exceed DriftBar (the dead-band that prevents live↔shadow flapping).
+	// Default 0.99 (vs DriftBar 0.98). Only deterministic routes (tool-selection,
+	// structured/low-temp outputs) reach it — free-form chat never promotes, by design.
+	PromoteBar float64 `yaml:"promote_bar"`
+	// MinPromoteSupport is the minimum shadow sample count a model needs before its
+	// rate is trusted for promotion. Default 100 — larger than MinSupport (50) so
+	// promotion is slower/more-evidenced than demotion.
+	MinPromoteSupport int `yaml:"min_promote_support"`
 }
 
 // Duration is a time.Duration that (un)marshals from human-friendly strings
@@ -504,6 +521,12 @@ func Default() Config {
 			TTLMin:          Duration(time.Minute),
 			TTLMax:          Duration(time.Hour),
 			AdaptiveTTL:     true,
+			// Auto-promotion is OFF by default (the one safe-default exception: flipping a
+			// route to live serving is too consequential to default on). These are the
+			// values used WHEN an operator sets enable_promotion: true.
+			EnablePromotion:   false,
+			PromoteBar:        0.99,
+			MinPromoteSupport: 100,
 		},
 		Auth:      Auth{Mode: "passthrough", Quota: Quota{Window: Duration(time.Minute), IdleTTL: Duration(10 * time.Minute)}},
 		Tenancy:   Tenancy{NamespaceCache: true},

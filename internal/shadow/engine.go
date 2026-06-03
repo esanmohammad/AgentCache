@@ -127,6 +127,60 @@ func (e *Engine) onDemote(route Route, matchRate float64, n int) {
 	})
 }
 
+// EnablePromotion turns on shadow→live auto-promotion (the capstone of the loop;
+// default OFF). promotable is the externally-supplied safety guard — true only when a
+// route may safely serve live (the bag-baseline veto and embedder-quality check live
+// there, in the proxy wiring that knows the lane). The engine supplies the rest of the
+// gate from its own state: the learned threshold, the live-sampling feasibility check,
+// and an audited promotion alert. It returns whether promotion actually took effect
+// (false if the dead-band or a nil predicate left it disabled — fail-safe).
+//
+// CONTRACT: wiring-time only, before serving.
+func (e *Engine) EnablePromotion(promoteBar float64, minPromoteSupport int, promotable func(Route) bool) bool {
+	if promotable == nil || e.sampleRate <= 0 {
+		// No guard, or no live sampling at all → a promoted route could never be
+		// watched and demoted. Refuse to enable (fail-safe).
+		return false
+	}
+	e.drift.SetPromotion(PromotionConfig{
+		PromoteBar:        promoteBar,
+		MinPromoteSupport: minPromoteSupport,
+		LearnedThreshold:  e.LearnedThreshold,
+		Promotable:        promotable,
+		CanSample:         e.CanSampleLive,
+		OnPromote:         e.onPromote,
+	})
+	return e.drift.PromotionEnabled()
+}
+
+// CanSampleLive reports whether a route can be re-checked against upstream once live —
+// the permanent drift sample. A route that can never be sampled (LiveSampleRate <= 0)
+// could never be auto-demoted if it later drifted, so it must not be auto-promoted in
+// the first place. (The M20 governor only THROTTLES sampling; it never zeroes it, so
+// the rate gate is the feasibility floor.)
+func (e *Engine) CanSampleLive(Route) bool { return e.sampleRate > 0 }
+
+// onPromote is the promotion controller's alert: a stable shadow route earned live
+// serving. Logged loudly and recorded as an attributed audit event (shadow→live,
+// actor "promotion-controller"), mirroring onDemote.
+func (e *Engine) onPromote(route Route, matchRate float64, n int) {
+	if e.log != nil {
+		e.log.Info("route auto-promoted to live (stable shadow)",
+			"path", route.Path, "provider", route.Provider, "model", route.Model,
+			"tenant", route.Tenant, "match_rate", matchRate, "samples", n)
+	}
+	e.audit.Record(obs.AuditEvent{
+		Actor:    "promotion-controller",
+		Action:   obs.ActionModeChange,
+		Path:     string(route.Path),
+		Provider: route.Provider,
+		Tenant:   route.Tenant,
+		Before:   string(cache.ModeShadow),
+		After:    string(cache.ModeLive),
+		Detail:   fmt.Sprintf("model=%s match_rate=%.4f samples=%d", route.Model, matchRate, n),
+	})
+}
+
 // RecordDivergence records a SHADOW-mode observation: the candidate the lane
 // would have served (cand/sim/had) versus the real upstream response. It is the
 // calibration signal for the threshold learner. Observations with no candidate
@@ -138,9 +192,13 @@ func (e *Engine) RecordDivergence(route Route, reqHash string, cand *provider.Ca
 	match := e.cmp.Match(cand, real)
 	e.rec.Add(Record{
 		TS: time.Now(), Route: route, ReqHash: reqHash,
-		Similarity: sim, Match: match, LatencyDelta: latencyDelta,
+		Similarity: sim, Match: match, Source: SrcShadow, LatencyDelta: latencyDelta,
 	})
 	e.note("shadow divergence", route, sim, match)
+	// Symmetric to drift's Observe→Check: a fresh shadow sample is a chance to
+	// auto-PROMOTE this route shadow→live if it has earned it. A no-op unless
+	// promotion is enabled (default off).
+	e.drift.CheckPromote(route)
 }
 
 // ShouldSampleLive reports whether a live hit should be re-checked against
@@ -171,7 +229,7 @@ func (e *Engine) ObserveLiveSample(route Route, reqHash string, served *provider
 	match := e.cmp.Match(served, real)
 	e.drift.Observe(Record{
 		TS: time.Now(), Route: route, ReqHash: reqHash,
-		Similarity: sim, Match: match, LatencyDelta: latencyDelta,
+		Similarity: sim, Match: match, Source: SrcLive, LatencyDelta: latencyDelta,
 	})
 	e.note("live shadow sample", route, sim, match)
 }

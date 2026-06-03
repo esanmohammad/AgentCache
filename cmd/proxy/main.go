@@ -440,6 +440,37 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 	// Drift auto-demotions are recorded as attributed audit events (M19).
 	eng.SetAudit(audit)
 
+	// Auto-promotion (default OFF): flip a shadow route to live once its production
+	// false-positive signal proves it is safe. The promotability guard is the lane's
+	// OWN authority — a semantic route may auto-promote only with a real embedder (never
+	// the bag baseline) and the lane's serve veto off; the exact tool lane is always
+	// safe to serve. Stays disabled unless promote_bar>drift_bar and live_sample_rate>0.
+	if cfg.Learning.EnablePromotion {
+		canServeLiveSemantic := embKind != "bag"
+		if sp, ok := semanticPath.(*semantic.Path); ok {
+			canServeLiveSemantic = canServeLiveSemantic && sp.CanServeLive()
+		}
+		promotable := func(route shadow.Route) bool {
+			switch route.Path {
+			case cache.PathSemantic:
+				return canServeLiveSemantic
+			case cache.PathTool:
+				return true // exact lane: a hit is byte-identical, always safe to serve live
+			default:
+				return false
+			}
+		}
+		if eng.EnablePromotion(cfg.Learning.PromoteBar, cfg.Learning.MinPromoteSupport, promotable) {
+			log.Info("auto-promotion enabled (shadow->live)",
+				"promote_bar", cfg.Learning.PromoteBar, "min_promote_support", cfg.Learning.MinPromoteSupport)
+		} else {
+			log.Warn("auto-promotion requested but stayed disabled",
+				"reason", "require promote_bar>drift_bar and live_sample_rate>0",
+				"promote_bar", cfg.Learning.PromoteBar, "drift_bar", cfg.Learning.DriftBar,
+				"live_sample_rate", cfg.Learning.LiveSampleRate)
+		}
+	}
+
 	// Pattern 5: gate the semantic serve threshold on the learned threshold when
 	// configured (tool_selection.threshold: learned). Falls back to the static
 	// route threshold until a route accumulates enough shadow evidence.

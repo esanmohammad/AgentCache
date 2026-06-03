@@ -1,6 +1,10 @@
 package shadow
 
-import "sync"
+import (
+	"sync"
+
+	"agentcache/internal/cache"
+)
 
 // Sink is the pluggable downstream for divergence records. The Recorder calls
 // Emit once per accepted Record so that callers can persist the full entry
@@ -105,7 +109,9 @@ func (r *Recorder) Samples(route Route) []Sample {
 // Match is true, along with n, the window size the rate was computed over.
 // Reporting n lets the learner and drift detector weight the rate by sample
 // support and ignore routes with too little traffic to trust. When the window
-// is empty it returns (0, 0).
+// is empty it returns (0, 0). It counts samples of EVERY source (the blended
+// rate the drift detector and learner read); the promotion controller reads the
+// source-filtered MatchRateBySource instead.
 func (r *Recorder) MatchRate(route Route) (rate float64, n int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -121,4 +127,46 @@ func (r *Recorder) MatchRate(route Route) (rate float64, n int) {
 		}
 	}
 	return float64(matches) / float64(n), n
+}
+
+// MatchRateBySource reports the match-rate over ONLY the samples of the given
+// source in route's window, with n the count of that source. It is the clean
+// signal the promotion controller gates on: promotion reads SrcShadow so a
+// leftover live re-check sample (from a prior live stint of a since-demoted route)
+// can never inflate the promote rate. Empty → (0, 0).
+func (r *Recorder) MatchRateBySource(route Route, want Source) (rate float64, n int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	matches := 0
+	for _, s := range r.window[route] {
+		if s.Source != want {
+			continue
+		}
+		n++
+		if s.Match {
+			matches++
+		}
+	}
+	if n == 0 {
+		return 0, 0
+	}
+	return float64(matches) / float64(n), n
+}
+
+// ModelsUnder returns every Route currently in the window that shares the given
+// (path, provider, tenant) triple — i.e. the distinct models observed under the
+// control-plane route the promotion controller acts on. The promotion gate uses it
+// to require AGREEMENT across all co-resident models before flipping the triple to
+// live, since cache.Modes has no model axis: promoting on one deterministic model's
+// evidence must not enable live serving for an unevaluated free-form sibling model.
+func (r *Recorder) ModelsUnder(path cache.Name, provider, tenant string) []Route {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Route
+	for rt := range r.window {
+		if rt.Path == path && rt.Provider == provider && rt.Tenant == tenant {
+			out = append(out, rt)
+		}
+	}
+	return out
 }

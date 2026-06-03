@@ -70,7 +70,7 @@ internal/store/              KV (ristretto/bbolt/redis) + VectorIndex (Brute exa
 internal/embed/              Embedder: bag baseline + onnx + remote HTTP backends
 internal/verify/             second-stage LLM-judge serve verifier (Tier-0 #1)
 internal/shadow/             learning/safety: logger, threshold, adaptive_ttl,
-                             drift, compare, pattern4/5/6, engine
+                             drift (demote + auto-promote), compare, pattern4/5/6, engine
 internal/auth/               passthrough + proxy-key auth, KeyStore, quota
 internal/cost/               LiteLLM price engine, $-saved
 internal/dashboard/          embedded SPA (index.html) + JSON API + live controls
@@ -298,6 +298,31 @@ bag-live veto closes M22.6). See [OPERATIONS.md](./OPERATIONS.md).
   and VETOES (forwards) if it doesn't apply — verified against real Ollama to veto the
   France/Germany + email/phone swaps while serving genuine rewords. Veto-only (prevents
   an FP, never causes one); serve-path only (not shadow); fail-toward-forwarding.
+- **Auto-promotion SHIPPED (default off, `learning.enable_promotion`) — the capstone of
+  the self-calibrating loop.** The drift `Detector` is now BIDIRECTIONAL: it still
+  auto-demotes a live route on drift, and now also auto-PROMOTES a shadow route to live
+  once its production false-positive signal proves it safe — the symmetric half drift.go
+  used to comment "we never auto-promote." Signal: the SrcShadow match-rate (Sample/Record
+  carry a `Source` so a leftover live re-check can't inflate the promote rate; demote still
+  reads the blended rate, unchanged). Gate (`promotableLocked`): EVERY well-observed model
+  (≥ `min_promote_support`, default 100, SrcShadow samples) under the
+  `(path,provider,tenant)` triple must clear `promote_bar` (0.99) AND have a learned
+  threshold AND be promotable AND be sampleable; one well-observed model below bar
+  DISQUALIFIES the triple (the **agreement gate** — `cache.Modes` has no model axis, so
+  promoting would serve an unevaluated sibling model; under-supported models are ignored
+  and drift backstops them post-promotion). Anti-flap: `promote_bar > drift_bar` (a strict
+  dead-band, enforced by `SetPromotion`) + a per-triple latch {pArmed,pPromoted,pBlocked}
+  where an auto-demote is a STICKY trip (no auto-re-promote until a human re-promotes,
+  which re-arms). Promotability guard is the lane's OWN authority — `semantic.Path.
+  CanServeLive()` (==!refuseLiveServe) + a real embedder (NEVER the bag baseline); the
+  exact tool lane is always safe. Feasibility: refuses to enable unless `live_sample_rate>0`
+  (a route it can't watch must not auto-promote). One `d.mu` owns both transitions (lock
+  order d.mu→{Modes m.mu, Recorder rc.mu}, no reverse, alerts outside the lock — exactly
+  drift's proven discipline; `modes.Set` under d.mu). Audited (`promotion-controller`
+  shadow→live). Designed by a safety-biased judge-panel workflow + cleared by an
+  adversarial review (0 confirmed defects). Because the match signal is whitespace-tolerant
+  EXACT-text, only DETERMINISTIC routes (tool/structured) ever reach 0.99 — free-form chat
+  never auto-promotes, by design. See OPERATIONS.md §6b.
 - The **prefix lane is an assist lane, wired (M16)**: the detector is wired into the
   non-stream path (`handler.SetPrefixDetector`), and on a confirmed prefix the
   Anthropic adapter splices a real `cache_control` breakpoint into the **outbound
