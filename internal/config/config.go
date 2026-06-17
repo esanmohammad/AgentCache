@@ -222,6 +222,13 @@ type Embedder struct {
 	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
 	Timeout   Duration `yaml:"timeout,omitempty"`
 	Normalize bool     `yaml:"normalize,omitempty"`
+	// MaxInputChars caps the input the remote embedder sends, keeping the TAIL when
+	// over the cap (0 = no cap, the default). Small local embedders have a hard
+	// context window (≈2k tokens for nomic-embed-text); an over-long agent prompt
+	// makes the endpoint reject the whole call (HTTP 400) and the semantic lane
+	// caches nothing. Set this to roughly the model's window in characters
+	// (≈4 chars/token, so ~6000 for a 2k-token model) so big prompts still embed.
+	MaxInputChars int `yaml:"max_input_chars,omitempty"`
 }
 
 type Cost struct {

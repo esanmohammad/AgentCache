@@ -59,9 +59,10 @@
 })();
 const token = sessionStorage.getItem("ac_token") || "";
 const headers = token ? { "Authorization": "Bearer " + token } : {};
-// API base = this page's path minus any trailing slash, so fetches resolve under
-// the dashboard mount whether or not the URL had a trailing slash.
-const apiBase = location.pathname.replace(/\/+$/, "");
+// API base = this page's path minus a trailing "index.html" and any trailing
+// slashes, so fetches resolve under the dashboard mount whether the URL was
+// "/_ac", "/_ac/", or "/_ac/index.html" (opening the file directly).
+const apiBase = location.pathname.replace(/\/(?:index\.html)?\/*$/i, "");
 const PATHS = ["coalesce", "tool", "prefix", "semantic"];
 const MODES = ["off", "shadow", "live"];
 

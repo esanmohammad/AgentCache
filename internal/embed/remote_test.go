@@ -217,6 +217,43 @@ func TestRemoteAPIErrorAndEmptyData(t *testing.T) {
 	}
 }
 
+func TestRemoteMaxInputCharsTailKeep(t *testing.T) {
+	const dim = 4
+	f := newFakeEmbed(t, okEmbedding(dim))
+	// Cap at 10 chars. The distinguishing content is the TAIL, so the tail is kept.
+	emb, err := New(Config{Provider: KindRemote, Endpoint: f.srv.URL, Dim: dim, MaxInputChars: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Over-cap input: only the trailing 10 runes reach the endpoint.
+	in := "HEAD-the-distinguishing-TAIL0123456789"
+	wantTail := string([]rune(in)[len([]rune(in))-10:])
+	if _, err := emb.Embed(in); err != nil {
+		t.Fatal(err)
+	}
+	if f.gotInput.Input != wantTail {
+		t.Fatalf("over-cap input not tail-truncated: got %q want %q", f.gotInput.Input, wantTail)
+	}
+
+	// Under-cap input passes through unchanged (no truncation).
+	if _, err := emb.Embed("short"); err != nil {
+		t.Fatal(err)
+	}
+	if f.gotInput.Input != "short" {
+		t.Fatalf("under-cap input was altered: %q", f.gotInput.Input)
+	}
+
+	// Multi-byte safety: a rune must never be split. Cap 3, input of 5 emoji.
+	embU, _ := New(Config{Provider: KindRemote, Endpoint: f.srv.URL, Dim: dim, MaxInputChars: 3})
+	if _, err := embU.Embed("😀😁😂🤣😎"); err != nil {
+		t.Fatal(err)
+	}
+	if got := []rune(f.gotInput.Input); len(got) != 3 || string(got) != "😂🤣😎" {
+		t.Fatalf("rune-unsafe truncation: got %q (%d runes)", f.gotInput.Input, len(got))
+	}
+}
+
 func TestRemoteDeterministic(t *testing.T) {
 	const dim = 8
 	f := newFakeEmbed(t, okEmbedding(dim))

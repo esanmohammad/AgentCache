@@ -38,8 +38,35 @@ func (k *memKV) Del(_ context.Context, key string) error {
 	return nil
 }
 
+// Scan makes memKV a store.Scanner so tests can exercise the real production purge
+// path (store.KVPurger), which deletes the response bodies AND drops the in-memory
+// vectors. Snapshots keys under lock, then visits them, so fn may Del without
+// mutating the map mid-iteration.
+func (k *memKV) Scan(_ context.Context, prefix string, fn func(key string) error) error {
+	k.mu.Lock()
+	keys := make([]string, 0, len(k.m))
+	for key := range k.m {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			keys = append(keys, key)
+		}
+	}
+	k.mu.Unlock()
+	for _, key := range keys {
+		if err := fn(key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func newPath(threshold float64) *Path {
 	return New(embed.NewBag(384), func() store.VectorIndex { return store.NewBrute(384) }, newMemKV(), threshold, time.Minute)
+}
+
+// newPathKV builds a path over a caller-supplied kv so a test can also drive the kv
+// (e.g. the production store.KVPurger) against the same store the path writes to.
+func newPathKV(threshold float64, kv store.KV) *Path {
+	return New(embed.NewBag(384), func() store.VectorIndex { return store.NewBrute(384) }, kv, threshold, time.Minute)
 }
 
 func req(tenant, model, text string) *provider.CanonicalRequest {
@@ -201,7 +228,15 @@ func TestSemantic_RefuseLiveServeVetoesHitButShadowObserves(t *testing.T) {
 // namespace is untouched (M18 purge).
 func TestSemantic_PurgeNamespacePrefix(t *testing.T) {
 	ctx := context.Background()
-	p := newPath(0.9)
+	// Drive the REAL admin purge (store.KVPurger), which both deletes the response
+	// bodies (the exact-match path reads these directly from the KV) AND drops the
+	// in-memory vectors (via the path's PurgeNamespacePrefix hook). Purging only the
+	// in-memory vectors is NOT sufficient now that the exact-match fast path serves a
+	// byte-identical repeat straight from the KV — so the test must model the full
+	// production purge to assert the post-purge no-serve guarantee.
+	kv := newMemKV()
+	p := newPathKV(0.9, kv)
+	purger := store.NewKVPurger(kv, p)
 	text := "rotate my api credentials safely"
 	if err := p.Store(ctx, req("acme", "gpt-4o", text), resp("ok")); err != nil {
 		t.Fatal(err)
@@ -213,15 +248,19 @@ func TestSemantic_PurgeNamespacePrefix(t *testing.T) {
 		t.Fatal("precondition: acme should hit before purge")
 	}
 
-	// nsKey is "{len}:{tenant}..."; a tenant prefix is the length-prefixed form.
-	n := p.PurgeNamespacePrefix(fmt.Sprintf("%d:%s", len("acme"), "acme"))
+	n, err := purger.PurgeTenant(ctx, "acme")
+	if err != nil {
+		t.Fatalf("purge acme: %v", err)
+	}
 	if n < 1 {
-		t.Errorf("expected to purge >=1 acme namespace, got %d", n)
+		t.Errorf("expected to purge >=1 acme body, got %d", n)
 	}
+	// Exact-match path must also miss after the purge: the body is gone from the KV
+	// AND the vector is gone from memory.
 	if _, hit, _ := p.Lookup(ctx, req("acme", "gpt-4o", text)); hit {
-		t.Error("acme served from cache after its namespace was purged")
+		t.Error("acme served from cache after its tenant was purged")
 	}
-	// globex is untouched.
+	// globex is untouched (tenant isolation: the purge never crosses tenants).
 	if _, hit, _ := p.Lookup(ctx, req("globex", "gpt-4o", text)); !hit {
 		t.Error("globex wrongly purged (isolation)")
 	}

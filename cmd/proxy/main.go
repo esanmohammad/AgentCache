@@ -245,14 +245,15 @@ func buildServer(cfg config.Config, log *slog.Logger) (*http.Server, func(contex
 		dim = 384
 	}
 	emb, eerr := embed.New(embed.Config{
-		Provider:  embed.Kind(cfg.Embedder.Provider),
-		Model:     cfg.Embedder.Model,
-		Path:      cfg.Embedder.Path,
-		Dim:       dim,
-		Endpoint:  cfg.Embedder.Endpoint,
-		APIKeyEnv: cfg.Embedder.APIKeyEnv,
-		Timeout:   cfg.Embedder.Timeout.D(),
-		Normalize: cfg.Embedder.Normalize,
+		Provider:      embed.Kind(cfg.Embedder.Provider),
+		Model:         cfg.Embedder.Model,
+		Path:          cfg.Embedder.Path,
+		Dim:           dim,
+		Endpoint:      cfg.Embedder.Endpoint,
+		APIKeyEnv:     cfg.Embedder.APIKeyEnv,
+		Timeout:       cfg.Embedder.Timeout.D(),
+		Normalize:     cfg.Embedder.Normalize,
+		MaxInputChars: cfg.Embedder.MaxInputChars,
 	})
 	if eerr != nil {
 		// A misconfigured embedder must not boot a silently-broken cache. shutdown()

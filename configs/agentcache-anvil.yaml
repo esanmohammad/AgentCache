@@ -1,0 +1,169 @@
+# AgentCache test config for Anvil integration.
+#
+# Routes Anvil's OpenCode HTTP traffic (POST /v1/chat/completions) through
+# AgentCache by pointing the openai-chat upstream at https://opencode.ai/zen/go.
+# Works identically for OpenRouter (https://openrouter.ai/api) — just change
+# the upstream and set OPENROUTER_BASE_URL=http://localhost:8080/v1 instead.
+#
+# Usage:
+#   go run ./cmd/proxy -config configs/agentcache-anvil.yaml
+#
+# Anvil env override (add to ~/.anvil/.env or export before running):
+#   OPENCODE_BASE_URL=http://localhost:8080/v1
+#
+# After two identical calls the second should return in <5ms (cache hit).
+# Dashboard: http://localhost:8080/_ac/ (no auth in this test config)
+schema_version: 1
+
+server:
+  addr: ":9090"
+  read_header_timeout: 10s
+  read_timeout: 60s
+  idle_timeout: 120s
+  shutdown_grace: 25s
+  max_body_bytes: 33554432
+
+storage:
+  l2:
+    driver: bbolt
+    path: ./agentcache-anvil.db  # separate DB from main; delete to reset
+
+control_plane:
+  durable: true
+
+security:
+  encryption:
+    enabled: false
+  redaction:
+    enabled: false
+
+admin:
+  enabled: false
+  token: ""
+  purge: false
+
+embedder:
+  # Real embedder via local Ollama (lightweight embedding model, no chat model
+  # loaded). This is what lets the semantic lane serve LIVE — the bag baseline
+  # cannot serve safely (paraphrases miss, negations false-hit). nomic-embed-text
+  # returns dim 768; the value MUST match or each call fails loud.
+  provider: remote
+  model: nomic-embed-text
+  dim: 768
+  endpoint: http://localhost:11434/v1/embeddings
+  api_key_env: ""   # local Ollama needs no auth
+  timeout: 10s
+  # nomic-embed-text has a ~2k-token context window. Anvil's agent prompts are far
+  # larger, so without a cap every embed call 400s ("input length exceeds the
+  # context length") and the semantic lane caches nothing. Cap the embed input to
+  # ~6000 chars (≈2k tokens), keeping the TAIL (the distinguishing latest turn). The
+  # exact-match fast path (RawHash) still caches/serves the FULL request regardless
+  # of this cap, so byte-identical re-runs hit even when truncation is lossy.
+  max_input_chars: 6000
+
+cost:
+  prices_path: ./model_prices.json
+  refresh: 24h
+
+providers:
+  # openai-chat handles POST /v1/chat/completions — the same path that
+  # OpenCode, OpenRouter, and OpenAI all use. Upstream is set to OpenCode
+  # so that AgentCache forwards Anvil's traffic to the right destination.
+  # Switch upstream to https://openrouter.ai/api for OpenRouter testing.
+  openai-chat:
+    upstream: https://opencode.ai/zen/go
+  openai-responses:
+    upstream: https://api.openai.com
+  anthropic:
+    upstream: https://api.anthropic.com
+  gemini:
+    upstream: https://generativelanguage.googleapis.com
+    api_version: v1beta
+
+routes:
+  coalesce:
+    mode: live
+  tool:
+    mode: live
+    ttl: 10m
+    strict: true
+  prefix:
+    mode: live
+    min_prefix_bytes: 1024
+    confirmations: 3
+    window: 8
+  semantic:
+    # LIVE with a real embedder (Ollama nomic-embed-text). Identical AND
+    # close-paraphrase requests serve from cache. threshold 0.95 = only serve a
+    # candidate at cosine >= 0.95 (high bar; tune up to 0.97+ to be stricter).
+    mode: live
+    threshold: 0.95
+    ttl: 30m
+    negation_guard: true   # never serve a polarity-inverted candidate (approve vs deny)
+    max_vectors: 50000
+    index: brute
+    hybrid:
+      bm25: true
+      rrf: true
+      reranker: feature
+    # CAVEAT (entity-swap): cosine alone cannot separate near-duplicates that
+    # differ only by an entity ("...in service A" vs "...in service B") — they can
+    # score >= threshold and falsely hit. The serve_verifier below fixes this with
+    # a small LLM judge, but that loads a CHAT model in Ollama (left OFF here to
+    # avoid the chat-model load you flagged). Enable it if you want bulletproof
+    # semantic serving:
+    # serve_verifier:
+    #   enabled: true
+    #   endpoint: http://localhost:11434/v1/chat/completions
+    #   model: gemma3:4b
+    #   timeout: 5s
+
+validity:
+  enabled: true
+  reject_empty_content: true
+  reject_truncated: true
+  reject_safety: true
+  reject_soft_error: true
+
+patterns:
+  reasoning_normalize: true
+  tool_selection:
+    mode: live
+    threshold: learned
+    shadow_sample: 0.05
+  failure_cache:
+    mode: off
+    ttl: 2s
+    jitter: true
+
+learning:
+  target_match_rate: 0.995
+  min_support: 50
+  fp_budget: 0.01
+  drift_bar: 0.98
+  live_sample_rate: 0.05
+  window: 500
+  ttl_min: 1m
+  ttl_max: 1h
+  adaptive_ttl: true
+  sample_route_per_min: 0
+  sample_usd_per_min: 0
+  enable_promotion: false
+  promote_bar: 0.99
+  min_promote_support: 100
+
+auth:
+  mode: passthrough  # client's Authorization header is forwarded upstream verbatim
+
+tenancy:
+  namespace_cache: true
+
+dashboard:
+  enabled: true
+  path: /_ac
+  auth: false   # no token required in this local test config
+
+obs:
+  forward_request_id: true
+  audit:
+    enabled: true

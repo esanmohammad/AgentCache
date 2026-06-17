@@ -247,6 +247,36 @@ func (p *Path) Lookup(ctx context.Context, req *provider.CanonicalRequest) (*pro
 	if p.refuseLiveServe {
 		return nil, false, nil
 	}
+	// Exact-match fast path: serve a byte-identical repeat (same RawHash, same
+	// tenant-isolated namespace) WITHOUT embedding. This is the collision-proof
+	// complement to the vector path below — it reads the exact, length-prefixed,
+	// tenant-first key Store wrote, so it can never serve another tenant's or a
+	// merely-similar request's bytes, and it works for prompts far larger than any
+	// embedder's context window (where the vector path's embed call would fail). A
+	// byte-identical request has an identical queryText, hence cosine 1.0 by
+	// construction, so it is gated by the SAME serve threshold (the learned one when
+	// present): when 1.0 < threshold the route is withheld here too, preserving the
+	// "threshold is the single serve gate" contract (Pattern 5 / pattern5_test). The
+	// negation guard is skipped (it can never fire on identical text), but the serve
+	// verifier still runs when configured — the contract is that it gates EVERY live
+	// serve (veto-only, never causes an FP), so honoring it on the exact path keeps
+	// that invariant intact; a veto or error is a clean miss (fail toward forwarding).
+	if 1.0 >= p.serveThreshold(req) {
+		if id, ierr := idFor(req); ierr == nil {
+			if raw, found, gerr := p.kv.Get(ctx, valueKey(id)); gerr == nil && found {
+				var out provider.CanonicalResponse
+				if json.Unmarshal(raw, &out) == nil {
+					if p.serveVerifier != nil {
+						serve, verr := p.serveVerifier.Verify(ctx, queryText(req), answerText(&out))
+						if verr != nil || !serve {
+							return nil, false, nil
+						}
+					}
+					return &out, true, nil
+				}
+			}
+		}
+	}
 	id, resp, cos, had, c, err := p.bestCandidate(ctx, req)
 	if err != nil || !had {
 		return nil, false, err
@@ -418,18 +448,20 @@ func (p *Path) selectBest(req *provider.CanonicalRequest, qtext string, cosineHi
 }
 
 // Store indexes req's query under its namespace and persists resp.
+//
+// The response body is persisted under the EXACT, tenant-isolated key FIRST —
+// before embedding — so a byte-identical repeat can be served by the exact-match
+// fast path in Lookup even when the embedder is unavailable or rejects an over-long
+// prompt. Embedding then adds the OPTIONAL vector/paraphrase capability; an embed
+// failure there is non-fatal (degrade to exact-only caching) rather than failing
+// the whole store, which previously cached nothing whenever a large agent prompt
+// overflowed the embedder's context window.
 func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *provider.CanonicalResponse) error {
-	qtext := queryText(req)
-	vec, err := p.emb.Embed(qtext)
-	if err != nil {
-		return fmt.Errorf("semantic: embed: %w", err)
-	}
-	ns := nsKey(req)
-	hash, err := keying.RawHash(req)
+	id, err := idFor(req)
 	if err != nil {
 		return fmt.Errorf("semantic: hash: %w", err)
 	}
-	id := ns + "#" + hash
+	ns := nsKey(req)
 	b, err := json.Marshal(resp)
 	if err != nil {
 		return fmt.Errorf("semantic: marshal: %w", err)
@@ -439,6 +471,13 @@ func (p *Path) Store(ctx context.Context, req *provider.CanonicalRequest, resp *
 	ttl := p.effectiveTTL(req)
 	if err := p.kv.Set(ctx, valueKey(id), b, ttl); err != nil {
 		return fmt.Errorf("semantic: set %q: %w", id, err)
+	}
+	// Vector index = the OPTIONAL paraphrase capability. Embed failure is non-fatal:
+	// the exact body is already stored above, so a byte-identical repeat still hits.
+	qtext := queryText(req)
+	vec, eerr := p.emb.Embed(qtext)
+	if eerr != nil {
+		return nil
 	}
 	c := p.corpus(ns, true)
 	meta := map[string]string{
@@ -615,6 +654,21 @@ func nsOfID(id string) string {
 }
 
 func valueKey(id string) string { return "sem:" + id }
+
+// idFor returns the storage id for req: its tenant-isolated namespace joined to
+// the raw request-body hash, "{nsKey}#{RawHash}". This is the SINGLE source of the
+// exact key that Store writes and the exact-match Lookup path reads — keeping both
+// sides identical by construction. nsKey is length-prefixed (tenant first), so the
+// id can never straddle a separator to collide two distinct tenants/routes, and
+// RawHash is injective over the request body, so the id identifies exactly one
+// request shape. An error is returned only when the request can't be canonicalized.
+func idFor(req *provider.CanonicalRequest) (string, error) {
+	hash, err := keying.RawHash(req)
+	if err != nil {
+		return "", err
+	}
+	return nsKey(req) + "#" + hash, nil
+}
 
 // queryText reduces a request to the text used for matching: text blocks from
 // the system prompt and messages, tool-result content, and tool calls (name +

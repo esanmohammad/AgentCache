@@ -53,6 +53,7 @@ type remoteEmbedder struct {
 	model    string
 	apiKey   string // resolved from APIKeyEnv at construction; NEVER logged or returned in an error
 	dim      int
+	maxChars int // 0 = no cap; otherwise keep the trailing maxChars runes of the input
 }
 
 var (
@@ -101,7 +102,29 @@ func newRemote(c Config) (Embedder, error) {
 		model:    c.Model,
 		apiKey:   key,
 		dim:      c.Dim,
+		maxChars: c.MaxInputChars,
 	}, nil
+}
+
+// capInput keeps the trailing maxChars runes of text (rune-safe, so it never
+// splits a multi-byte rune). Returns text unchanged when maxChars <= 0 or text
+// already fits. The tail is kept deliberately: the distinguishing content of an
+// agent request (its latest turn / task) trails the shared persona/system header,
+// so the tail discriminates better under a small embedder's context window.
+func capInput(text string, maxChars int) string {
+	if maxChars <= 0 {
+		return text
+	}
+	// Fast path: a string of N bytes has at most N runes, so when the byte length
+	// already fits the cap no rune scan is needed (the common case once tuned).
+	if len(text) <= maxChars {
+		return text
+	}
+	r := []rune(text)
+	if len(r) <= maxChars {
+		return text
+	}
+	return string(r[len(r)-maxChars:])
 }
 
 // Kind reports the remote backend (a REAL semantic embedder for the boot guard).
@@ -132,7 +155,7 @@ type remoteResp struct {
 // vectors) because store.Brute's cosine==dot-product assumption requires unit-norm
 // vectors — a non-normalized backend would silently break nearest-neighbour search.
 func (r *remoteEmbedder) Embed(text string) ([]float32, error) {
-	body, err := json.Marshal(remoteReq{Model: r.model, Input: text, EncodingFormat: "float"})
+	body, err := json.Marshal(remoteReq{Model: r.model, Input: capInput(text, r.maxChars), EncodingFormat: "float"})
 	if err != nil {
 		return nil, fmt.Errorf("embed(remote): marshal: %w", err)
 	}

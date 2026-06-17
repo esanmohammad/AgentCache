@@ -61,6 +61,17 @@ type Config struct {
 	APIKeyEnv string        // remote backend: env var holding the API key (never the key itself); empty => no auth header
 	Timeout   time.Duration // remote backend: per-embed HTTP timeout (default 10s)
 	Normalize bool          // advisory: the remote backend always L2-normalizes (the index requires unit vectors)
+	// MaxInputChars caps the input the remote backend embeds, keeping the TAIL
+	// when over the cap (0 = no cap). A small local embedder has a hard context
+	// window (e.g. ~2k tokens for nomic-embed-text); an over-long input makes the
+	// endpoint reject the whole call (HTTP 400), which blinds the lane. Capping
+	// lets oversized prompts still embed. The tail is kept because a request's
+	// DISTINGUISHING content (the latest turn / task) trails its shared boilerplate
+	// (persona/system), so the tail discriminates better than the head. Note the
+	// trade-off: truncation is lossy, so two requests sharing a tail can collide to
+	// a high cosine — the exact-match (RawHash) path is the collision-proof
+	// complement. Applied identically on Store and Lookup, so keys stay consistent.
+	MaxInputChars int
 }
 
 // New constructs the configured embedder backend. It NEVER silently falls back
